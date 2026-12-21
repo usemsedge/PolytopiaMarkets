@@ -216,8 +216,10 @@ async function checkGrowthFrontier(MiniZinc, testCase, depth) {
   const { plans, existingBorderGrowthCount } = planBorderGrowths(grid, cityCenters, actionOrder, depth);
 
   const oraclePoints = [];
+  const oracleByOwnership = new Map();
   for (const plan of plans) {
     const oracle = await bruteForceParetoFrontier(grid, cityCenters, actionOrder.concat(plan.growthCities));
+    oracleByOwnership.set(ownershipSignature(plan.owner), oracle);
     for (const config of oracle) {
       oraclePoints.push({
         marketTotal: config.marketTotal,
@@ -252,6 +254,74 @@ async function checkGrowthFrontier(MiniZinc, testCase, depth) {
     if (rescored.marketTotal !== point.marketTotal || rescored.buildingTotal !== point.buildingTotal) {
       problems.push(`a growth point re-scores as (${rescored.marketTotal},${rescored.buildingTotal}) but reports (${point.marketTotal},${point.buildingTotal})`);
     }
+  }
+  problems.push(...await checkLockedCityFrontier(MiniZinc, testCase, depth, oracleByOwnership));
+  return problems;
+}
+
+function ownershipSignature(owner) {
+  return owner.map((row) => row.join(',')).join(';');
+}
+
+/**
+ * Locks the first city that has not grown yet and checks the sweep never grows
+ * it: the frontier must be exactly the non-dominated oracle points of the plans
+ * that leave it alone.
+ *
+ * The oracle frontiers are reused from the unlocked check, looked up by
+ * ownership: every plan without the locked city is also an unlocked plan, but
+ * the planner may have kept a different growth set with the same borders.
+ *
+ * @param {object} MiniZinc - The `minizinc` namespace.
+ * @param {object} testCase - The map, cities and action order.
+ * @param {number} depth - Extra border growths to search.
+ * @param {Map<string, object[]>} oracleByOwnership - Oracle frontier for each
+ *   ownership the unlocked plans produce.
+ * @returns {Promise<string[]>} Discrepancies found.
+ */
+async function checkLockedCityFrontier(MiniZinc, testCase, depth, oracleByOwnership) {
+  const { grid, cityCenters, actionOrder } = testCase;
+  const lockedCityId = cityCenters.findIndex((_, cityId) => actionOrder.filter((id) => id === cityId).length === 1);
+  if (lockedCityId === -1) return [];
+  const problems = [];
+  const lockedCityIds = [lockedCityId];
+
+  const { plans, existingBorderGrowthCount } =
+    planBorderGrowths(grid, cityCenters, actionOrder, depth, lockedCityIds);
+  if (plans.some((plan) => plan.growthCities.includes(lockedCityId))) {
+    problems.push(`a growth plan grows locked city ${lockedCityId}`);
+  }
+  const oraclePoints = [];
+  for (const plan of plans) {
+    const oracle = oracleByOwnership.get(ownershipSignature(plan.owner));
+    if (!oracle) {
+      problems.push(`locked plan [${plan.growthCities}] has borders no unlocked plan has`);
+      continue;
+    }
+    for (const config of oracle) {
+      oraclePoints.push({
+        marketTotal: config.marketTotal,
+        buildingTotal: config.buildingTotal,
+        borderGrowthCount: existingBorderGrowthCount + plan.growthCities.length,
+      });
+    }
+  }
+
+  let solved;
+  try {
+    solved = await solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, actionOrder,
+      { maxExtraBorderGrowths: depth, lockedCityIds });
+  } catch (error) {
+    problems.push(`locked growth sweep threw: ${error.message}`);
+    return problems;
+  }
+  if (solved.some((point) => point.extraBorderGrowthCities.includes(lockedCityId))) {
+    problems.push(`the frontier grows locked city ${lockedCityId}`);
+  }
+  const expected = formatGrowthTotals(nonDominatedTriples(oraclePoints));
+  const actual = formatGrowthTotals(nonDominatedTriples(solved));
+  if (actual !== expected) {
+    problems.push(`frontier with city ${lockedCityId} locked: solver ${actual} vs oracle ${expected}`);
   }
   return problems;
 }

@@ -501,28 +501,31 @@ function ownedTileCount(owner) {
  * grow? Growths within one plan go in city id order, so contested tiles fall to
  * the lowest id; other orders of the same set are not tried.
  *
- * Cities that already grew are left alone, as are ones whose growth would claim
- * nothing (their ring is all obstacle, off-map or already owned) — appending
- * actions never takes a tile away, so such a city claims nothing in any plan.
- * Plans that come out with identical ownership are collapsed to one.
+ * Cities that already grew are left alone, as are locked ones (in the game a
+ * city whose border growth was turned down can never grow) and ones whose growth
+ * would claim nothing (their ring is all obstacle, off-map or already owned) —
+ * appending actions never takes a tile away, so such a city claims nothing in
+ * any plan. Plans that come out with identical ownership are collapsed to one.
  *
  * @param {number[][]} grid - Tile types per cell.
  * @param {{row: number, col: number}[]} cityCenters - City centre per city id.
  * @param {number[]} actionOrder - City ids in capture/growth order.
  * @param {number} maxExtraGrowths - Most growths any one plan may add.
+ * @param {number[]} [lockedCityIds] - City ids no plan may grow.
  * @returns {{plans: GrowthPlan[], existingBorderGrowthCount: number}} The plans
  *   in the order to try them, and how many growths `actionOrder` already has.
  */
-export function planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowths) {
+export function planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowths, lockedCityIds = []) {
   const actionCountByCity = cityCenters.map((_, cityId) =>
     actionOrder.reduce((count, id) => count + (id === cityId ? 1 : 0), 0));
   const existingBorderGrowthCount = actionCountByCity.filter((count) => count >= 2).length;
+  const lockedCities = new Set(lockedCityIds);
 
   const baseOwner = computeOwnership(grid, cityCenters, actionOrder);
   const baseOwnedCount = ownedTileCount(baseOwner);
   const growableCities = cityCenters
     .map((_, cityId) => cityId)
-    .filter((cityId) => actionCountByCity[cityId] === 1)
+    .filter((cityId) => actionCountByCity[cityId] === 1 && !lockedCities.has(cityId))
     .filter((cityId) => ownedTileCount(
       computeOwnership(grid, cityCenters, actionOrder.concat([cityId]))) > baseOwnedCount);
 
@@ -632,6 +635,7 @@ function sortedFrontier(frontier) {
  * @param {number[]} actionOrder - City ids in capture/growth order.
  * @param {object} [options] - As sweepFrontier, plus:
  * @param {number} [options.maxExtraBorderGrowths] - Growth depth to search.
+ * @param {number[]} [options.lockedCityIds] - City ids that may not grow.
  * @param {number} [options.sweepTimeBudgetMs] - Rough cap on the whole sweep.
  *   No new plan is started once it is spent.
  * @param {number} [options.planTimeBudgetMs] - Rough cap on any single plan, so
@@ -652,7 +656,7 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
 
   const maxExtraGrowths = options.maxExtraBorderGrowths ?? maxExtraBorderGrowths(cityCenters.length);
   const { plans, existingBorderGrowthCount } =
-    planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowths);
+    planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowths, options.lockedCityIds);
 
   const frontier = [];
   for (const plan of plans) {

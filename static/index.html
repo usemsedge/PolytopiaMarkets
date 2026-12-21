@@ -101,6 +101,12 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
 .sidebar-item.upgrade-tool{background:#e8f4fd}
 .sidebar-item.upgrade-tool.active{border-color:#29b6f6;background:#b3e5fc}
 .sidebar-item.upgrade-tool img{width:100%;height:100%;object-fit:contain}
+/* Thin black edge, like the one drawn into the other tiles' artwork. */
+.upgrade-icon{display:block;width:100%;height:100%;object-fit:contain;box-sizing:border-box;border:1.5px solid #000}
+.sidebar-item.lock-tool{background:#eee}
+.sidebar-item.lock-tool.active{border-color:#4285f4}
+.lock-icon{display:block;width:100%;height:100%}
+.cell-lock-badge{position:absolute;top:3%;right:3%;width:38%;height:38%;z-index:40;pointer-events:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
 .si-bg,.si-overlay{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;display:block}
 .si-bg{z-index:1}
 .si-overlay{z-index:2}
@@ -182,6 +188,8 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
   #tile-cols{order:2;flex:0 0 auto;display:flex;flex-wrap:wrap;justify-content:center;gap:4px;width:calc(5 * 48px + 4 * 4px);max-width:100%;margin:0 auto}
   .tile-col{display:contents}
   .sidebar-item{width:48px;height:48px}
+  /* Columns flatten into one wrapped list here; keep the lock tool last. */
+  .sidebar-item.lock-tool{order:1}
   #palette-actions{order:3;display:flex;flex-direction:row;flex-wrap:nowrap;justify-content:center;align-items:flex-end;gap:12px;flex:1 0 100%;width:100%}
   #selected-section,#undo-clear-section{flex:0 0 auto;width:auto;max-width:none}
   #selected-section{display:flex;flex-direction:column;align-items:center;gap:6px}
@@ -229,7 +237,12 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
   Click a <strong>village</strong> to turn it into a <strong>small city</strong> (3×3 border).<br>
   Click a <strong>small city</strong> to expand to a <strong>big city</strong> (5×5 border). <br>
   Polytopia rules are upheld (cities which expand earlier get contested tiles).<br>
-  Existing cities cannot be overwritten with other tile tools, and you must <strong>Undo</strong> or <strong>Clear</strong> them.
+  To remove a city, paint over it with any other tile. Its border growths go with it, and its
+  neighbours take back any tiles it had won.</p>
+<p><strong>To lock a city's borders:</strong></p>
+<p>Select the <strong>Lock</strong> tool (the padlock) and click a <strong>small city</strong> to lock it; click it again to unlock.<br>
+  In the game, a city whose border growth you turn down can never grow later. <strong>Calculate</strong> never suggests
+  border-growing a locked city, and the <strong>Upgrade</strong> tool will not grow it until you unlock it.</p>
 
 <hr>
 <p><strong>What this can and can't do</strong></p>
@@ -398,11 +411,21 @@ const tileOverlay = {
 };
 const tileNames = { 0:'field',1:'village',2:'mountain',3:'crop',4:'windmill',5:'market',6:'farm',7:'water',8:'small_city',9:'big_city' };
 const upgradeChain = { 1: 8, 8: 9 };
-const sidebarCols = [[0, 7, 2], [3, 6, 4], [1, 'upgrade', 5]];
+const sidebarCols = [[0, 7, 2, 'lock'], [3, 6, 4], [1, 'upgrade', 5]];
+// A padlock on a field tile, with the same thin black edge (6/256 of the width)
+// as the tile artwork.
+const LOCK_ICON_SVG = '<svg class="lock-icon" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="0.5625" y="0.5625" width="46.875" height="46.875" fill="#64a01e" stroke="#000" stroke-width="1.125"/>' +
+  '<path d="M17 22v-5a7 7 0 0 1 14 0v5" fill="none" stroke="#000" stroke-width="3.5" stroke-linecap="round"/>' +
+  '<rect x="13" y="21" width="22" height="16" rx="2.5" fill="#000"/>' +
+  '<circle cx="24" cy="27.5" r="2.4" fill="#fff"/><rect x="23" y="28" width="2" height="5" rx="1" fill="#fff"/></svg>';
 const cityTiles = new Set([8, 9]);
 const cityShapeOverlay = new Set([8, 9]);
 
 let cityCenters = [], actionOrder = [], tilesOwnedByCity = {}, selectedVal = 1, cellSize = 100;
+// City ids whose borders may never grow: the optimizer will not suggest growing
+// them. Kept sorted.
+let lockedCities = [];
 const DEFAULT_GRID_SIZE = 5;
 function newRow(len) { return Array.from({ length: len }, () => 0); }
 function emptyGrid(size = DEFAULT_GRID_SIZE) {
@@ -416,19 +439,20 @@ function cloneTilesOwnedByCity(src) {
   for (const k of Object.keys(src)) out[k] = src[k].map(t => ({ r: t.r, c: t.c }));
   return out;
 }
-function snapshotEditorState() {
+function cloneSnapshot(snapshot) {
   return {
-    grid: grid.map(row => row.slice()),
-    cityCenters: cityCenters.map(cc => ({ r: cc.r, c: cc.c })),
-    actionOrder: actionOrder.slice(),
-    tilesOwnedByCity: cloneTilesOwnedByCity(tilesOwnedByCity)
+    grid: snapshot.grid.map(row => row.slice()),
+    cityCenters: snapshot.cityCenters.map(cc => ({ r: cc.r, c: cc.c })),
+    actionOrder: snapshot.actionOrder.slice(),
+    tilesOwnedByCity: cloneTilesOwnedByCity(snapshot.tilesOwnedByCity || {}),
+    lockedCities: (snapshot.lockedCities || []).slice(),
   };
 }
+function snapshotEditorState() {
+  return cloneSnapshot({ grid, cityCenters, actionOrder, tilesOwnedByCity, lockedCities });
+}
 function restoreEditorState(s) {
-  grid = s.grid.map(row => row.slice());
-  cityCenters = s.cityCenters.map(cc => ({ r: cc.r, c: cc.c }));
-  actionOrder = s.actionOrder.slice();
-  tilesOwnedByCity = cloneTilesOwnedByCity(s.tilesOwnedByCity);
+  ({ grid, cityCenters, actionOrder, tilesOwnedByCity, lockedCities } = cloneSnapshot(s));
 }
 function pushUndoSnapshot() { undoStack.push(snapshotEditorState()); updateUndoButton(); cancelCalculation(); resetPreviewState(); }
 function updateUndoButton() { const b = $('undo-btn'); if (b) b.disabled = undoStack.length === 0; }
@@ -442,16 +466,34 @@ function undoOnce() {
   render();
   persistSessions();
 }
-function rebuildOwnership() {
-  tilesOwnedByCity = {};
+// Replays the capture/growth order: a city's first action claims its 3x3, its
+// second its 5x5, and contested tiles go to whoever claimed them first.
+function ownershipFor(centers, order) {
+  const ownedByCity = {};
   const seen = new Map();
-  for (const idx of actionOrder) {
-    const center = cityCenters[idx];
+  for (const idx of order) {
+    const center = centers[idx];
     if (!center) continue;
     const seenCount = seen.get(idx) ?? 0;
-    claimTiles(idx, center.r, center.c, seenCount === 0 ? 1 : 2);
+    claimTilesInto(ownedByCity, idx, center.r, center.c, seenCount === 0 ? 1 : 2);
     seen.set(idx, seenCount + 1);
   }
+  return ownedByCity;
+}
+function rebuildOwnership() { tilesOwnedByCity = ownershipFor(cityCenters, actionOrder); }
+// The editor state once city `idx` is gone. The cities after it are renumbered
+// down by one, and borders are replayed without it, so tiles it had won can fall
+// to its neighbours.
+function editorStateWithoutCity(idx) {
+  const renumber = id => (id > idx ? id - 1 : id);
+  const centers = cityCenters.filter((_, i) => i !== idx);
+  const order = actionOrder.filter(id => id !== idx).map(renumber);
+  return {
+    cityCenters: centers,
+    actionOrder: order,
+    lockedCities: lockedCities.filter(id => id !== idx).map(renumber),
+    tilesOwnedByCity: ownershipFor(centers, order),
+  };
 }
 
 const SESSION_STORAGE_KEY = 'polyMarketCalc.sessions.v1';
@@ -477,6 +519,7 @@ function emptySession(name) {
     cityCenters: [],
     actionOrder: [],
     tilesOwnedByCity: {},
+    lockedCities: [],
     undoStack: [],
     previewConfigs: [],
     selectedConfigIdx: -1,
@@ -491,12 +534,8 @@ function cloneSessionState(s) {
     cityCenters: s.cityCenters.map(cc => ({ r: cc.r, c: cc.c })),
     actionOrder: s.actionOrder.slice(),
     tilesOwnedByCity: cloneTilesOwnedByCity(s.tilesOwnedByCity || {}),
-    undoStack: (s.undoStack || []).map(snapshot => ({
-      grid: snapshot.grid.map(row => row.slice()),
-      cityCenters: snapshot.cityCenters.map(cc => ({ r: cc.r, c: cc.c })),
-      actionOrder: snapshot.actionOrder.slice(),
-      tilesOwnedByCity: cloneTilesOwnedByCity(snapshot.tilesOwnedByCity || {})
-    })),
+    lockedCities: (s.lockedCities || []).slice(),
+    undoStack: (s.undoStack || []).map(cloneSnapshot),
     previewConfigs: s.previewConfigs || [],
     selectedConfigIdx: s.selectedConfigIdx ?? -1,
     hasUserPickedConfig: !!s.hasUserPickedConfig,
@@ -509,12 +548,8 @@ function captureCurrentIntoSession() {
   s.cityCenters = cityCenters.map(cc => ({ r: cc.r, c: cc.c }));
   s.actionOrder = actionOrder.slice();
   s.tilesOwnedByCity = cloneTilesOwnedByCity(tilesOwnedByCity);
-  s.undoStack = undoStack.slice(-MAX_UNDO).map(snapshot => ({
-    grid: snapshot.grid.map(row => row.slice()),
-    cityCenters: snapshot.cityCenters.map(cc => ({ r: cc.r, c: cc.c })),
-    actionOrder: snapshot.actionOrder.slice(),
-    tilesOwnedByCity: cloneTilesOwnedByCity(snapshot.tilesOwnedByCity || {})
-  }));
+  s.lockedCities = lockedCities.slice();
+  s.undoStack = undoStack.slice(-MAX_UNDO).map(cloneSnapshot);
   s.previewConfigs = previewConfigs;
   s.selectedConfigIdx = selectedConfigIdx;
   s.hasUserPickedConfig = hasUserPickedConfig;
@@ -524,12 +559,8 @@ function applySessionToGlobals(s) {
   cityCenters = s.cityCenters.map(cc => ({ r: cc.r, c: cc.c }));
   actionOrder = s.actionOrder.slice();
   tilesOwnedByCity = cloneTilesOwnedByCity(s.tilesOwnedByCity || {});
-  undoStack = (s.undoStack || []).map(snapshot => ({
-    grid: snapshot.grid.map(row => row.slice()),
-    cityCenters: snapshot.cityCenters.map(cc => ({ r: cc.r, c: cc.c })),
-    actionOrder: snapshot.actionOrder.slice(),
-    tilesOwnedByCity: cloneTilesOwnedByCity(snapshot.tilesOwnedByCity || {})
-  }));
+  lockedCities = (s.lockedCities || []).slice();
+  undoStack = (s.undoStack || []).map(cloneSnapshot);
   previewConfigs = s.previewConfigs || [];
   selectedConfigIdx = s.selectedConfigIdx ?? -1;
   hasUserPickedConfig = !!s.hasUserPickedConfig;
@@ -552,6 +583,7 @@ function persistSessions() {
         cityCenters: s.cityCenters,
         actionOrder: s.actionOrder,
         tilesOwnedByCity: s.tilesOwnedByCity,
+        lockedCities: s.lockedCities,
         undoStack: (s.undoStack || []).slice(-MAX_UNDO),
       })),
     };
@@ -573,6 +605,7 @@ function loadPersistedSessions() {
       cityCenters: s.cityCenters || [],
       actionOrder: s.actionOrder || [],
       tilesOwnedByCity: s.tilesOwnedByCity || {},
+      lockedCities: s.lockedCities || [],
       undoStack: s.undoStack || [],
       previewConfigs: [],
       selectedConfigIdx: -1,
@@ -839,8 +872,11 @@ function initSessions() {
   }
 }
 function isUpgradeTool() { return selectedVal === 'upgrade'; }
+function isLockTool() { return selectedVal === 'lock'; }
+function isToolVal(val) { return val === 'upgrade' || val === 'lock'; }
 function tileInnerHTML(val) {
-  if (val === 'upgrade') return '<img src="img/upgrade.png" alt="" style="width:100%;height:100%;object-fit:contain">';
+  if (val === 'upgrade') return '<img class="upgrade-icon" src="img/upgrade.png" alt="">';
+  if (val === 'lock') return LOCK_ICON_SVG;
   const cityOv = cityShapeOverlay.has(val) ? ' si-overlay--city' : '';
   return (tileBg[val] ? `<img class="si-bg" src="${tileBg[val]}" alt="">` : '') +
     (tileOverlay[val] ? `<img class="si-overlay${cityOv}" src="${tileOverlay[val]}" alt="">` : '');
@@ -853,12 +889,14 @@ function buildSidebar() {
     colEl.className = 'tile-col';
     col.forEach(val => {
       const item = document.createElement('div');
-      const isUp = val === 'upgrade';
-      const citySide = !isUp && cityShapeOverlay.has(val);
-      item.className = 'sidebar-item' + (isUp ? ' upgrade-tool' : '') + (citySide ? ' sidebar-city-tile' : '') + (val === selectedVal ? ' active' : '');
+      const isUp = val === 'upgrade', isLock = val === 'lock';
+      const citySide = !isToolVal(val) && cityShapeOverlay.has(val);
+      item.className = 'sidebar-item' + (isUp ? ' upgrade-tool' : '') + (isLock ? ' lock-tool' : '') + (citySide ? ' sidebar-city-tile' : '') + (val === selectedVal ? ' active' : '');
       item.dataset.val = val;
       item.innerHTML = tileInnerHTML(val);
-      item.title = isUp ? 'Upgrade: village → small city → big city' : (tileNames[val] || '');
+      item.title = isUp ? 'Upgrade: village → small city → big city'
+        : isLock ? 'Lock borders: click a small city so the optimizer never border-grows it'
+        : (tileNames[val] || '');
       item.addEventListener('click', () => selectTile(val));
       colEl.appendChild(item);
     });
@@ -870,14 +908,18 @@ function selectTile(val) {
   selectedVal = val;
   document.querySelectorAll('.sidebar-item').forEach(el => el.classList.toggle('active', el.dataset.val == selectedVal));
   updateSelectedBox();
+  render();
 }
 function updateSelectedBox() {
   const box = $('selected-box');
   box.innerHTML = tileInnerHTML(selectedVal);
-  const isCityShape = selectedVal !== 'upgrade' && cityShapeOverlay.has(selectedVal);
+  const isCityShape = !isToolVal(selectedVal) && cityShapeOverlay.has(selectedVal);
   box.classList.toggle('selected-has-city', !!isCityShape);
 }
 function cityIdxAt(r, c) { return cityCenters.findIndex(cc => cc.r === r && cc.c === c); }
+function isCityLocked(idx) { return lockedCities.includes(idx); }
+// Only a small city can be locked: a big city has already grown.
+function canToggleLock(r, c) { return grid[r][c] === 8 && cityIdxAt(r, c) !== -1; }
 function allOwnedSet(ownedByCity) {
   const s = new Set();
   Object.values(ownedByCity).forEach(tiles => tiles.forEach(t => s.add(`${t.r},${t.c}`)));
@@ -933,18 +975,28 @@ function villageConflict(r, c) {
   }
   return false;
 }
-function cityAlreadyHas(r, c, tileVal) {
-  const ownerIdx = Object.entries(tilesOwnedByCity).find(([, tiles]) => tiles.some(t => t.r === r && t.c === c))?.[0];
+function cityAlreadyHas(r, c, tileVal, ownedByCity = tilesOwnedByCity) {
+  const ownerIdx = Object.entries(ownedByCity).find(([, tiles]) => tiles.some(t => t.r === r && t.c === c))?.[0];
   if (ownerIdx === undefined) return false;
-  return tilesOwnedByCity[ownerIdx].some(t => {
+  return ownedByCity[ownerIdx].some(t => {
     const gr = grid[t.r], gv = gr && gr[t.c];
     return gv === tileVal;
   });
 }
 function handleCellClick(r, c) {
-  if (isUpgradeTool()) {
+  if (isLockTool()) {
+    if (!canToggleLock(r, c)) { disallowedAction(r, c); return; }
+    const idx = cityIdxAt(r, c);
+    pushUndoSnapshot();
+    lockedCities = isCityLocked(idx)
+      ? lockedCities.filter(id => id !== idx)
+      : lockedCities.concat(idx).sort((a, b) => a - b);
+    render();
+    persistSessions();
+    flashPlacedCell(r, c);
+  } else if (isUpgradeTool()) {
     const cur = grid[r][c], next = upgradeChain[cur];
-    if (next === undefined) { disallowedAction(r, c); return; }
+    if (next === undefined || !canUpgradeAt(r, c)) { disallowedAction(r, c); return; }
     pushUndoSnapshot();
     grid[r][c] = next;
     if (cur === 1) {
@@ -960,11 +1012,16 @@ function handleCellClick(r, c) {
     persistSessions();
     flashPlacedCell(r, c);
   } else {
-    if (cityTiles.has(grid[r][c])) { disallowedAction(r, c); return; }
+    // Painting over a city removes it; the market and windmill limits are
+    // checked against the borders it leaves behind.
+    const removedIdx = cityTiles.has(grid[r][c]) ? cityIdxAt(r, c) : -1;
+    const withoutCity = removedIdx === -1 ? null : editorStateWithoutCity(removedIdx);
+    const ownedAfter = withoutCity ? withoutCity.tilesOwnedByCity : tilesOwnedByCity;
     if (selectedVal === 1 && villageConflict(r, c)) { disallowedAction(r, c); return; }
-    if (selectedVal === 5 && cityAlreadyHas(r, c, 5)) { disallowedAction(r, c); return; }
-    if (selectedVal === 4 && cityAlreadyHas(r, c, 4)) { disallowedAction(r, c); return; }
+    if (selectedVal === 5 && cityAlreadyHas(r, c, 5, ownedAfter)) { disallowedAction(r, c); return; }
+    if (selectedVal === 4 && cityAlreadyHas(r, c, 4, ownedAfter)) { disallowedAction(r, c); return; }
     pushUndoSnapshot();
+    if (withoutCity) ({ cityCenters, actionOrder, lockedCities, tilesOwnedByCity } = withoutCity);
     grid[r][c] = selectedVal;
     render();
     persistSessions();
@@ -972,6 +1029,10 @@ function handleCellClick(r, c) {
   }
 }
 function canUpgrade(val) { return upgradeChain[val] !== undefined; }
+// A locked city cannot border-grow until it is unlocked.
+function canUpgradeAt(r, c) {
+  return canUpgrade(grid[r][c]) && !(grid[r][c] === 8 && isCityLocked(cityIdxAt(r, c)));
+}
 
 function activePreviewConfig() {
   if (selectedConfigIdx < 0 || selectedConfigIdx >= previewConfigs.length) return null;
@@ -1080,7 +1141,9 @@ function render() {
       const val = grid[r][c], cell = document.createElement('div');
       cell.className = 'cell';
       cell.style.width = cell.style.height = cellSize + 'px';
-      if ((isUpgradeTool() && !canUpgrade(val)) || (!isUpgradeTool() && cityTiles.has(val))) cell.classList.add('no-upgrade');
+      const isDisallowed = isLockTool() ? !canToggleLock(r, c)
+        : isUpgradeTool() && !canUpgradeAt(r, c);
+      if (isDisallowed) cell.classList.add('no-upgrade');
       if (cityShapeOverlay.has(val)) cell.classList.add('cell--city-tile');
       if (tileBg[val]) { const bg = document.createElement('img'); bg.className = 'cell-bg'; bg.src = tileBg[val]; cell.appendChild(bg); }
       if (tileOverlay[val]) {
@@ -1107,6 +1170,13 @@ function render() {
         pv.alt = '';
         cell.appendChild(pv);
         cell.classList.add('cell--has-growth-preview');
+      }
+      if (val === 8 && isCityLocked(cityIdxAt(r, c))) {
+        const badge = document.createElement('div');
+        badge.className = 'cell-lock-badge';
+        badge.innerHTML = LOCK_ICON_SVG;
+        badge.title = 'Borders locked: this city will not be border-grown';
+        cell.appendChild(badge);
       }
       cell.addEventListener('click', () => handleCellClick(r, c));
       container.appendChild(cell);
@@ -1197,6 +1267,7 @@ $('calc-btn').onclick = () => {
     flatGrid: Int32Array.from(flatGrid),
     cityFlat: Int32Array.from(cityFlat),
     actionOrder: Int32Array.from(actionOrder),
+    lockedCities: lockedCities.slice(),
   }, {
     // Show the frontier as soon as it has a point; the rest fills in after.
     onFrontier: (configs) => {
@@ -1225,7 +1296,7 @@ $('clear-btn').onclick = () => {
   if (confirm('Reset to 5x5 grid?')) {
     resetUndoHistory();
     grid = emptyGrid();
-    cityCenters = []; actionOrder = []; tilesOwnedByCity = {};
+    cityCenters = []; actionOrder = []; tilesOwnedByCity = {}; lockedCities = [];
     cancelCalculation();
     resetPreviewState();
     render();
