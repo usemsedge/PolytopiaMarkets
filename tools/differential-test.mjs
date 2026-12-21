@@ -19,8 +19,10 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadMiniZincWasm } from './minizinc-node.mjs';
 import { bruteForceParetoFrontier } from './oracle.mjs';
-import { solveParetoFrontier, solveBorderGrowthFrontier, planBorderGrowths } from '../static/market-solver.mjs';
-import { TILE, computeOwnership, scoreLayout } from '../static/market-rules.mjs';
+import {
+  solveParetoFrontier, solveBorderGrowthFrontier, solveMostPopulationLayout, planBorderGrowths,
+} from '../static/market-solver.mjs';
+import { TILE, UNOWNED, computeOwnership, scoreLayout } from '../static/market-rules.mjs';
 
 const DEFAULT_RANDOM_CASE_COUNT = 200;
 const DEFAULT_SEED = 1;
@@ -232,11 +234,13 @@ async function checkGrowthFrontier(MiniZinc, testCase, depth) {
   let solved;
   try {
     solved = await solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, actionOrder,
-      { maxExtraBorderGrowths: depth });
+      { maxExtraBorderGrowths: depth, includePopulationConfig: true });
   } catch (error) {
     problems.push(`growth sweep threw: ${error.message}`);
     return problems;
   }
+  problems.push(...checkGrowthPopulationConfig(testCase, plans, existingBorderGrowthCount, solved));
+  solved = solved.filter((point) => !point.isPopulationConfig);
 
   const expected = formatGrowthTotals(nonDominatedTriples(oraclePoints));
   const actual = formatGrowthTotals(nonDominatedTriples(solved));
@@ -256,6 +260,34 @@ async function checkGrowthFrontier(MiniZinc, testCase, depth) {
     }
   }
   problems.push(...await checkLockedCityFrontier(MiniZinc, testCase, depth, oracleByOwnership));
+  return problems;
+}
+
+/**
+ * The sweep's population config must be the most population of any plan, at
+ * the fewest growths that reach it, and must come last.
+ */
+function checkGrowthPopulationConfig(testCase, plans, existingBorderGrowthCount, solved) {
+  const { grid, cityCenters } = testCase;
+  const populationConfigs = solved.filter((point) => point.isPopulationConfig);
+  if (populationConfigs.length !== 1 || !solved[solved.length - 1].isPopulationConfig) {
+    return [`expected one population config, last; got ${populationConfigs.length}`];
+  }
+  let bestTotal = -1;
+  let bestGrowthCount = 0;
+  for (const plan of plans) {
+    const total = bruteForceMostPopulation(grid, plan.owner, cityCenters.length);
+    const growthCount = existingBorderGrowthCount + plan.growthCities.length;
+    if (total > bestTotal || (total === bestTotal && growthCount < bestGrowthCount)) {
+      bestTotal = total;
+      bestGrowthCount = growthCount;
+    }
+  }
+  const [config] = populationConfigs;
+  const problems = mostPopulationLayoutProblems(grid, config, bestTotal);
+  if (config.borderGrowthCount !== bestGrowthCount) {
+    problems.push(`most population needs ${bestGrowthCount} growths but the sweep's uses ${config.borderGrowthCount}`);
+  }
   return problems;
 }
 
@@ -326,6 +358,58 @@ async function checkLockedCityFrontier(MiniZinc, testCase, depth, oracleByOwners
   return problems;
 }
 
+/**
+ * The most building population any layout without new markets reaches, by
+ * trying every choice of at most one new building per city. Cities that
+ * already have a building keep it and get no other; markets on the map stay.
+ *
+ * @param {number[][]} grid - Tile types per cell.
+ * @param {number[][]} owner - Owner per cell from computeOwnership.
+ * @param {number} cityCount - Number of cities.
+ * @returns {number} The best building total.
+ */
+function bruteForceMostPopulation(grid, owner, cityCount) {
+  const choicesByCity = Array.from({ length: cityCount }, () => [null]);
+  const hasBuilding = new Array(cityCount).fill(false);
+  grid.forEach((row, r) => row.forEach((type, c) => {
+    const cityId = owner[r][c];
+    if (cityId === UNOWNED) return;
+    if (type === TILE.BUILDING) hasBuilding[cityId] = true;
+    if (type === TILE.EMPTY || type === TILE.RESOURCE) choicesByCity[cityId].push([r, c]);
+  }));
+  const layout = grid.map((row) => row.slice());
+  let best = 0;
+  const walk = (cityId) => {
+    if (cityId === cityCount) {
+      best = Math.max(best, scoreLayout(layout, owner).buildingTotal);
+      return;
+    }
+    for (const choice of hasBuilding[cityId] ? [null] : choicesByCity[cityId]) {
+      if (choice) layout[choice[0]][choice[1]] = TILE.BUILDING;
+      walk(cityId + 1);
+      if (choice) layout[choice[0]][choice[1]] = grid[choice[0]][choice[1]];
+    }
+  };
+  walk(0);
+  return best;
+}
+
+/** Problems with a most-population layout: new markets, or a wrong score. */
+function mostPopulationLayoutProblems(grid, config, expectedBuildingTotal) {
+  const problems = [];
+  const placesMarket = config.layout.some((row, r) => row.some((type, c) =>
+    type === TILE.MARKET && grid[r][c] !== TILE.MARKET));
+  if (placesMarket) problems.push('the most-population layout places a market');
+  const rescored = scoreLayout(config.layout, config.owner);
+  if (rescored.buildingTotal !== config.buildingTotal) {
+    problems.push(`the most-population layout re-scores as ${rescored.buildingTotal} pop but reports ${config.buildingTotal}`);
+  }
+  if (config.buildingTotal !== expectedBuildingTotal) {
+    problems.push(`most population: solver ${config.buildingTotal} vs brute force ${expectedBuildingTotal}`);
+  }
+  return problems;
+}
+
 function describeCase(testCase) {
   return [
     `  grid: ${JSON.stringify(testCase.grid)}`,
@@ -367,6 +451,10 @@ async function checkCase(MiniZinc, testCase, index) {
   if (expected.marketTotalAtLeast !== undefined && !(solved[0]?.marketTotal >= expected.marketTotalAtLeast)) {
     problems.push(`expected market total >= ${expected.marketTotalAtLeast}, solver gave ${solved[0]?.marketTotal}`);
   }
+
+  const mostPopulation = await solveMostPopulationLayout(MiniZinc, grid, owner, cityCenters.length);
+  problems.push(...mostPopulationLayoutProblems(grid, mostPopulation,
+    bruteForceMostPopulation(grid, owner, cityCenters.length)));
 
   const growthDepth = growthCheckDepth(testCase, index);
   if (growthDepth > 0) problems.push(...await checkGrowthFrontier(MiniZinc, testCase, growthDepth));

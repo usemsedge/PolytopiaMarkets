@@ -23,6 +23,8 @@ const SOLVER_WORKER_COUNT = 1;
  *   to border-grow on top of what the map already has.
  * @property {Int32Array} layout - Tile types, row-major.
  * @property {boolean} isProvenOptimal - False if a time limit cut the search short.
+ * @property {boolean} isPopulationConfig - True for the one extra layout with
+ *   the most building population and no new markets. It always comes last.
  */
 
 /**
@@ -50,6 +52,7 @@ export function createMarketCalculator() {
     extraBorderGrowthCities: config.extraBorderGrowthCities.slice(),
     layout: Int32Array.from(config.layout.flat()),
     isProvenOptimal: config.isProvenOptimal,
+    isPopulationConfig: Boolean(config.isPopulationConfig),
   });
 
   async function calculate({ rows, cols, flatGrid, cityFlat, actionOrder, lockedCities = [] }, callbacks = {}) {
@@ -66,6 +69,7 @@ export function createMarketCalculator() {
     const frontier = await solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, Array.from(actionOrder), {
       ...INTERACTIVE_SOLVE_LIMITS,
       lockedCityIds: Array.from(lockedCities),
+      includePopulationConfig: true,
       signal: callbacks.signal,
       onFrontier: callbacks.onFrontier
         ? (configs) => callbacks.onFrontier(configs.map(toPageConfig))

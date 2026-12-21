@@ -165,6 +165,9 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
 .config-btn{display:flex;flex-direction:column;align-items:center;gap:1px;padding:4px 10px;border:2px solid #c5cae9;border-radius:6px;background:#fff;color:#5c6bc0;cursor:pointer;font:500 12px system-ui,-apple-system,sans-serif;line-height:1.2}
 .config-btn:hover{background:#eef0ff;border-color:#9fa8da}
 .config-btn.active{background:#5c6bc0;border-color:#3949ab;color:#fff}
+.config-btn.pop{border-color:#e1bee7;color:#8e24aa}
+.config-btn.pop:hover{background:#f8eefa;border-color:#ce93d8}
+.config-btn.pop.active{background:#8e24aa;border-color:#6a1b9a;color:#fff}
 .config-btn-idx{font-weight:700;font-size:11px;letter-spacing:.03em}
 .config-btn-totals{font-size:11px;white-space:nowrap}
 .calc-totals-row{display:flex;gap:18px;justify-content:center}
@@ -225,7 +228,8 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
 <p>Use the tabs at the top for independent maps. <strong>Import</strong> opens the map in a new tab with no undo history and no calculation preview. <strong>Export</strong> writes this tab as Polytopia Board Notation. Sessions are saved in this browser.</p>
 <p>Click <strong>Calculate</strong> to find the best possible market layouts.</p>
 <p>Each result is a trade-off between <strong>market stars</strong>, <strong>building population</strong> and
-  <strong>border growths</strong> used; pick one to preview it. A result may ask for border growths the map
+  <strong>border growths</strong> used; pick one to preview it. The last result, <strong>Pop</strong>, ignores
+  markets entirely: it places no markets and gets the most building population it can. A result may ask for border growths the map
   does not have yet — those cities are outlined in teal, with the borders they would gain.</p>
 <p>To use for buildings/resources other than windmills/farms, make the following substitutions: 
   <br>Math: Windmill -> Sawmill, Forest -> Crop, Lumber Hut -> Farm
@@ -1040,17 +1044,20 @@ function activePreviewConfig() {
 }
 // A frontier point is unique in its three objectives, so they identify it
 // across the reruns that arrive while the sweep is still going.
+// The population config sits outside the frontier and can share its scores.
 function configKey(cfg) {
-  return `${cfg.borderGrowthCount}:${cfg.marketTotal}:${cfg.buildingTotal}`;
+  return `${cfg.isPopulationConfig ? 'pop' : 'frontier'}:${cfg.borderGrowthCount}:${cfg.marketTotal}:${cfg.buildingTotal}`;
 }
 // Configs are ordered fewest growths first, then most stars, so the first
-// config with the highest star total is also the cheapest way to reach it.
+// config with the highest star total is also the cheapest way to reach it. The
+// population config is only picked when it is all there is so far.
 function bestMarketConfigIdx() {
   let best = -1;
   previewConfigs.forEach((cfg, i) => {
+    if (cfg.isPopulationConfig) return;
     if (best < 0 || cfg.marketTotal > previewConfigs[best].marketTotal) best = i;
   });
-  return best;
+  return best >= 0 ? best : previewConfigs.length - 1;
 }
 function describeGrowths(cfg) {
   const grown = cfg.extraBorderGrowthCities
@@ -1067,19 +1074,24 @@ function renderConfigSelector() {
   previewConfigs.forEach((cfg, i) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'config-btn' + (i === selectedConfigIdx ? ' active' : '');
+    b.className = 'config-btn' + (cfg.isPopulationConfig ? ' pop' : '') + (i === selectedConfigIdx ? ' active' : '');
     b.setAttribute('aria-pressed', i === selectedConfigIdx ? 'true' : 'false');
     const unprovenMark = cfg.isProvenOptimal === false ? '*' : '';
-    b.innerHTML = `<span class="config-btn-idx">#${i + 1}</span><span class="config-btn-totals">${cfg.marketTotal}★ · ${cfg.buildingTotal} pop · ${cfg.borderGrowthCount} BG${unprovenMark}</span>`;
+    const label = cfg.isPopulationConfig ? 'Pop' : `#${i + 1}`;
+    const totals = cfg.isPopulationConfig
+      ? `${cfg.buildingTotal} pop · ${cfg.borderGrowthCount} BG`
+      : `${cfg.marketTotal}★ · ${cfg.buildingTotal} pop · ${cfg.borderGrowthCount} BG`;
+    b.innerHTML = `<span class="config-btn-idx">${label}</span><span class="config-btn-totals">${totals}${unprovenMark}</span>`;
     const unprovenNote = ' Best layout found within the time limit; not proven optimal.';
-    b.title = describeGrowths(cfg) + (unprovenMark ? unprovenNote : '');
+    const popNote = cfg.isPopulationConfig ? 'Most building population, with no markets placed. ' : '';
+    b.title = popNote + describeGrowths(cfg) + (unprovenMark ? unprovenNote : '');
     b.addEventListener('click', () => selectConfig(i));
     el.appendChild(b);
   });
 }
 function updateTotalsDisplay() {
   const fields = [
-    [$('market-stars-value'), cfg => cfg.marketTotal],
+    [$('market-stars-value'), cfg => (cfg.isPopulationConfig ? '—' : cfg.marketTotal)],
     [$('building-pop-value'), cfg => cfg.buildingTotal],
     [$('border-growth-value'), cfg => cfg.borderGrowthCount],
   ];

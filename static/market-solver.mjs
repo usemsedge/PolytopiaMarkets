@@ -84,10 +84,12 @@ set of TILE: preplacedBuildings;
 set of TILE: preplacedMarkets;
 
 % Sweep controls: which objective to maximise, an optional exact market total
-% to hold while maximising buildings, and the epsilon floor on buildings.
+% to hold while maximising buildings, the epsilon floor on buildings, and
+% whether the solver may place markets of its own.
 bool: isMaximizingMarket;
 int: marketTotalPinned;
 int: buildingTotalMin;
+bool: isPlacingMarkets;
 
 array[TILE] of var bool: hasBuilding;
 array[TILE] of var bool: hasMarket;
@@ -96,6 +98,9 @@ array[TILE] of var 0..maxMarketLevel: marketLevel;
 
 constraint forall(p in preplacedBuildings)(hasBuilding[p]);
 constraint forall(p in preplacedMarkets)(hasMarket[p]);
+constraint if not isPlacingMarkets then
+  forall(p in TILE where not (p in preplacedMarkets))(not hasMarket[p])
+endif;
 constraint forall(p in TILE)(not (hasBuilding[p] /\\ hasMarket[p]));
 constraint forall(c in CITY)(sum(p in TILE where cityOf[p] = c)(bool2int(hasBuilding[p])) <= 1);
 constraint forall(c in CITY)(sum(p in TILE where cityOf[p] = c)(bool2int(hasMarket[p])) <= 1);
@@ -241,7 +246,7 @@ function applyPlacements(grid, tiles, hasBuilding, hasMarket) {
  *
  * @param {object} MiniZinc - The `minizinc` namespace.
  * @param {object} modelData - Static data from buildPlacementModelData.
- * @param {{isMaximizingMarket: boolean, marketTotalPinned: number, buildingTotalMin: number}} sweep
+ * @param {{isMaximizingMarket: boolean, marketTotalPinned: number, buildingTotalMin: number, isPlacingMarkets: boolean}} sweep
  * @param {string} solver - MiniZinc solver tag.
  * @param {number|undefined} timeLimitMs - Cap on this solve; undefined means none.
  * @param {AbortSignal} [signal] - Aborting it cancels the solve, which kills the
@@ -361,7 +366,7 @@ async function sweepFrontier(MiniZinc, grid, owner, cityCount, options) {
 
     const marketSolution = await solvePlacements(
       MiniZinc, data,
-      { isMaximizingMarket: true, marketTotalPinned: NOT_PINNED, buildingTotalMin },
+      { isMaximizingMarket: true, marketTotalPinned: NOT_PINNED, buildingTotalMin, isPlacingMarkets: true },
       solver, solveLimit(options.marketTimeLimitMs), options.signal,
     );
     if (marketSolution === null) break;
@@ -374,7 +379,7 @@ async function sweepFrontier(MiniZinc, grid, owner, cityCount, options) {
 
     const tiebreakSolution = budgetLeftMs() === 0 ? { isTimedOut: true } : await solvePlacements(
       MiniZinc, data,
-      { isMaximizingMarket: false, marketTotalPinned: marketBest.marketTotal, buildingTotalMin },
+      { isMaximizingMarket: false, marketTotalPinned: marketBest.marketTotal, buildingTotalMin, isPlacingMarkets: true },
       solver, solveLimit(options.tiebreakTimeLimitMs), options.signal,
     );
     if (tiebreakSolution === null) {
@@ -399,6 +404,53 @@ async function sweepFrontier(MiniZinc, grid, owner, cityCount, options) {
     buildingTotalMin = best.buildingTotal + 1;
   }
   return configs;
+}
+
+/**
+ * Finds the layout with the most building population for one ownership map,
+ * leaving markets out entirely: the solver places none of its own, and market
+ * stars play no part in the choice. Markets already on the map stay where they
+ * are, since they occupy their tiles.
+ *
+ * @param {object} MiniZinc - The `minizinc` package namespace (wasm or native).
+ * @param {number[][]} grid - Tile types per cell.
+ * @param {number[][]} owner - Owner per cell from computeOwnership.
+ * @param {number} cityCount - Number of cities.
+ * @param {object} [options]
+ * @param {string} [options.solver] - MiniZinc solver tag.
+ * @param {number} [options.tiebreakTimeLimitMs] - Cap on the solve.
+ * @param {() => number} [options.budgetLeftMs] - Milliseconds left; nothing is
+ *   started once it is spent.
+ * @param {AbortSignal} [options.signal] - Aborting it cancels the solve.
+ * @returns {Promise<FrontierConfig|null>} The layout, scored like any other,
+ *   or null if the budget ran out before one was found.
+ * @throws {Error} If the solver fails, or if the layout does not score what
+ *   the model claimed.
+ */
+export async function solveMostPopulationLayout(MiniZinc, grid, owner, cityCount, options = {}) {
+  const budgetLeftMs = options.budgetLeftMs ?? (() => Infinity);
+  if (budgetLeftMs() === 0) return null;
+  const { tiles, data } = buildPlacementModelData(grid, owner, cityCount);
+  const limit = Math.min(options.tiebreakTimeLimitMs ?? Infinity, budgetLeftMs());
+  const solution = await solvePlacements(
+    MiniZinc, data,
+    { isMaximizingMarket: false, marketTotalPinned: NOT_PINNED, buildingTotalMin: 0, isPlacingMarkets: false },
+    options.solver ?? DEFAULT_SOLVER,
+    Number.isFinite(limit) ? Math.max(1, Math.round(limit)) : undefined,
+    options.signal,
+  );
+  if (solution === null) throw new Error('No layout without new markets satisfies the model');
+  if (solution.isTimedOut) return null;
+  const layout = applyPlacements(grid, tiles, solution.hasBuilding, solution.hasMarket);
+  const placedMarket = tiles.some((tile, index) => solution.hasMarket[index] && grid[tile.row][tile.col] !== TILE.MARKET);
+  if (placedMarket) throw new Error('The most-population solve placed a market');
+  return {
+    ...scoreLayout(layout, owner),
+    layout,
+    owner,
+    isProvenOptimal: solution.isProvenOptimal,
+    solveStatistics: [solution.statistics],
+  };
 }
 
 /**
@@ -629,6 +681,11 @@ function sortedFrontier(frontier) {
  * growth count that beats it, so callers are handed the whole frontier through
  * `onFrontier` rather than one point at a time.
  *
+ * With `includePopulationConfig`, each plan also gets a solveMostPopulationLayout
+ * solve, and the layout with the most building population (fewest growths on a
+ * tie) is appended after the frontier, marked `isPopulationConfig`. It ignores
+ * markets, so it is not part of the frontier and is not compared against it.
+ *
  * @param {object} MiniZinc - The `minizinc` package namespace (wasm or native).
  * @param {number[][]} grid - Tile types per cell.
  * @param {{row: number, col: number}[]} cityCenters - City centre per city id.
@@ -636,6 +693,8 @@ function sortedFrontier(frontier) {
  * @param {object} [options] - As sweepFrontier, plus:
  * @param {number} [options.maxExtraBorderGrowths] - Growth depth to search.
  * @param {number[]} [options.lockedCityIds] - City ids that may not grow.
+ * @param {boolean} [options.includePopulationConfig] - Also find the layout
+ *   with the most building population and no new markets.
  * @param {number} [options.sweepTimeBudgetMs] - Rough cap on the whole sweep.
  *   No new plan is started once it is spent.
  * @param {number} [options.planTimeBudgetMs] - Rough cap on any single plan, so
@@ -659,6 +718,11 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
     planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowths, options.lockedCityIds);
 
   const frontier = [];
+  let populationConfig = null;
+  const withPopulationConfig = () => {
+    const sorted = sortedFrontier(frontier);
+    return populationConfig ? sorted.concat(populationConfig) : sorted;
+  };
   for (const plan of plans) {
     options.signal?.throwIfAborted();
     if (frontier.length > 0 && budgetLeftMs() === 0) break;
@@ -666,6 +730,26 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
     const planBudgetLeftMs = () => Math.min(budgetLeftMs(), options.planTimeBudgetMs
       ? Math.max(0, options.planTimeBudgetMs - (performance.now() - planStartedAt))
       : Infinity);
+
+    // The population solve is the cheap one, so it goes first: a market sweep
+    // that spends the plan's whole budget cannot starve it.
+    if (options.includePopulationConfig) {
+      const mostPopulation = await solveMostPopulationLayout(MiniZinc, grid, plan.owner, cityCenters.length, {
+        ...options,
+        budgetLeftMs: planBudgetLeftMs,
+      });
+      // Plans run fewest growths first, so only a strictly better total
+      // replaces the one found so far.
+      if (mostPopulation && (!populationConfig || mostPopulation.buildingTotal > populationConfig.buildingTotal)) {
+        populationConfig = {
+          ...mostPopulation,
+          borderGrowthCount: existingBorderGrowthCount + plan.growthCities.length,
+          extraBorderGrowthCities: plan.growthCities.slice(),
+          isPopulationConfig: true,
+        };
+        if (options.onFrontier) options.onFrontier(withPopulationConfig());
+      }
+    }
 
     await sweepFrontier(MiniZinc, grid, plan.owner, cityCenters.length, {
       ...options,
@@ -677,9 +761,9 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
           borderGrowthCount: existingBorderGrowthCount + plan.growthCities.length,
           extraBorderGrowthCities: plan.growthCities.slice(),
         });
-        if (hasChanged && options.onFrontier) options.onFrontier(sortedFrontier(frontier));
+        if (hasChanged && options.onFrontier) options.onFrontier(withPopulationConfig());
       },
     });
   }
-  return sortedFrontier(frontier);
+  return withPopulationConfig();
 }
