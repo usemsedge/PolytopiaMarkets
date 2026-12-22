@@ -1,8 +1,8 @@
 {
   "scripts": {
     "start": "node server.js",
-    "test": "node --no-memory-protection-keys tools/differential-test.mjs",
-    "bench": "node --no-memory-protection-keys tools/bench.mjs"
+    "test": "node --no-memory-protection-keys --no-wasm-code-gc tools/differential-test.mjs",
+    "bench": "node --no-memory-protection-keys --no-wasm-code-gc tools/bench.mjs"
   },
   "dependencies": {
     "express": "^5.2.1"

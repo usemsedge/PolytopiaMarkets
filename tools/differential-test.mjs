@@ -12,9 +12,15 @@
  * is one oracle run per plan, which the exponential brute force can only afford
  * on the smallest cases, so it is limited to those.
  *
- * Usage: node tools/differential-test.mjs [randomCaseCount] [seed]
+ * Cases are spread over child processes, one per core by default. A child
+ * that crashes (minizinc-node.mjs describes an intermittent V8 teardown crash)
+ * fails only the case it was on, which is retried once in a fresh child.
+ *
+ * Usage: node tools/differential-test.mjs [randomCaseCount] [seed] [--jobs=N]
  */
+import { fork } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadMiniZincWasm } from './minizinc-node.mjs';
@@ -28,7 +34,8 @@ import { TILE, UNOWNED, computeOwnership, scoreLayout } from '../static/market-r
 
 const DEFAULT_RANDOM_CASE_COUNT = 200;
 const DEFAULT_SEED = 1;
-let equivalentsCheckedCount = 0;
+const WORKER_FLAG = '--case-worker';
+const MAX_CRASHES_PER_CASE = 2;
 const CORPUS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tests', 'corpus');
 
 /** Random maps stay small enough for the exponential oracle to finish quickly. */
@@ -595,7 +602,10 @@ function describeCase(testCase) {
 }
 
 /**
- * Runs one case through both searches and returns a list of discrepancies.
+ * Runs one case through both searches.
+ *
+ * @returns {Promise<{problems: string[], isEquivalentsChecked: boolean}>} The
+ *   discrepancies found, and whether the equivalent-layout listing was checked.
  */
 async function checkCase(MiniZinc, testCase, index) {
   const problems = [];
@@ -615,7 +625,7 @@ async function checkCase(MiniZinc, testCase, index) {
     solved = await solveParetoFrontier(MiniZinc, grid, cityCenters, actionOrder);
   } catch (error) {
     problems.push(`solver threw: ${error.message}`);
-    return problems;
+    return { problems, isEquivalentsChecked: false };
   }
 
   if (formatTotals(solved) !== formatTotals(oracle)) {
@@ -634,30 +644,131 @@ async function checkCase(MiniZinc, testCase, index) {
 
   const equivalents = await checkEquivalentLayouts(MiniZinc, grid, owner, cityCenters.length, solved, mostPopulation);
   problems.push(...equivalents.problems);
-  if (equivalents.isChecked) equivalentsCheckedCount++;
 
   const growthDepth = growthCheckDepth(testCase, index);
   if (growthDepth > 0) problems.push(...await checkGrowthFrontier(MiniZinc, testCase, growthDepth));
-  return problems;
+  return { problems, isEquivalentsChecked: equivalents.isChecked };
+}
+
+/**
+ * Child process: checks the cases the parent sends, one at a time, and sends
+ * back each result. Exits when the parent disconnects.
+ */
+async function runCaseWorker() {
+  const MiniZinc = await loadMiniZincWasm();
+  process.on('disconnect', () => {
+    MiniZinc.shutdown();
+    process.exit(0);
+  });
+  process.on('message', async ({ index, testCase }) => {
+    let result;
+    try {
+      result = await checkCase(MiniZinc, testCase, index);
+    } catch (error) {
+      result = { problems: [`check threw: ${error.stack || error.message}`], isEquivalentsChecked: false };
+    }
+    process.send({ index, ...result });
+  });
+  process.send({ isReady: true });
+}
+
+/**
+ * Checks every case across `jobCount` child processes, handing out the next
+ * case whenever a child finishes one, since case costs vary a lot.
+ *
+ * @param {object[]} cases - The test cases, in order.
+ * @param {number} jobCount - How many children to run at once.
+ * @param {(index: number, result: object) => void} onResult - Called once per
+ *   case, in any order.
+ * @returns {Promise<number>} How many child crashes there were.
+ */
+function runCasesInChildren(cases, jobCount, onResult) {
+  return new Promise((resolve) => {
+    let nextIndex = 0;
+    let doneCount = 0;
+    let crashCount = 0;
+    const retries = [];
+    const crashesByIndex = new Map();
+    const children = new Set();
+
+    const takeCase = () => (retries.length > 0 ? retries.shift() : (nextIndex < cases.length ? nextIndex++ : null));
+    const finishCase = (index, result) => {
+      onResult(index, result);
+      doneCount++;
+      if (doneCount === cases.length) {
+        for (const child of children) child.disconnect();
+        resolve(crashCount);
+      }
+    };
+
+    const startChild = () => {
+      const child = fork(fileURLToPath(import.meta.url), [WORKER_FLAG], { execArgv: process.execArgv });
+      let currentIndex = null;
+      children.add(child);
+      const sendNext = () => {
+        currentIndex = takeCase();
+        if (currentIndex === null) return;
+        child.send({ index: currentIndex, testCase: cases[currentIndex] });
+      };
+      child.on('message', (message) => {
+        if (message.isReady) return sendNext();
+        currentIndex = null;
+        finishCase(message.index, message);
+        sendNext();
+      });
+      child.on('exit', (code, signal) => {
+        children.delete(child);
+        if (currentIndex === null) return;
+        crashCount++;
+        const crashes = (crashesByIndex.get(currentIndex) ?? 0) + 1;
+        crashesByIndex.set(currentIndex, crashes);
+        if (crashes >= MAX_CRASHES_PER_CASE) {
+          finishCase(currentIndex, {
+            problems: [`the child process crashed ${crashes} times on this case (last exit: ${signal ?? code})`],
+            isEquivalentsChecked: false,
+          });
+        } else {
+          retries.push(currentIndex);
+        }
+        if (doneCount < cases.length) startChild();
+      });
+    };
+
+    const childCount = Math.max(1, Math.min(jobCount, cases.length));
+    for (let i = 0; i < childCount; i++) startChild();
+  });
+}
+
+function parseArgs(argv) {
+  const positional = argv.filter((arg) => !arg.startsWith('--'));
+  const jobsArg = argv.find((arg) => arg.startsWith('--jobs='));
+  return {
+    randomCaseCount: Number(positional[0] ?? DEFAULT_RANDOM_CASE_COUNT),
+    seed: Number(positional[1] ?? DEFAULT_SEED),
+    jobCount: jobsArg ? Number(jobsArg.slice('--jobs='.length)) : os.availableParallelism(),
+  };
 }
 
 async function main() {
-  const randomCaseCount = Number(process.argv[2] ?? DEFAULT_RANDOM_CASE_COUNT);
-  const seed = Number(process.argv[3] ?? DEFAULT_SEED);
-  const MiniZinc = await loadMiniZincWasm();
-
-  let failureCount = 0;
+  const { randomCaseCount, seed, jobCount } = parseArgs(process.argv.slice(2));
   const startedAt = Date.now();
-  try {
-    const corpus = loadCorpus();
-    const random = makeRandom(seed);
-    const cases = corpus.concat(
-      Array.from({ length: randomCaseCount }, (_, i) => randomCase(random, i)));
+  const corpus = loadCorpus();
+  const random = makeRandom(seed);
+  const cases = corpus.concat(
+    Array.from({ length: randomCaseCount }, (_, i) => randomCase(random, i)));
+  const growthCheckedCount = cases.filter((testCase, index) => growthCheckDepth(testCase, index) > 0).length;
 
-    let growthCheckedCount = 0;
-    for (const [index, testCase] of cases.entries()) {
-      if (growthCheckDepth(testCase, index) > 0) growthCheckedCount++;
-      const problems = await checkCase(MiniZinc, testCase, index);
+  // Results arrive in any order; print them in case order.
+  const results = new Array(cases.length);
+  let printedCount = 0;
+  let failureCount = 0;
+  let equivalentsCheckedCount = 0;
+  const printReady = () => {
+    while (printedCount < cases.length && results[printedCount]) {
+      const index = printedCount++;
+      const { problems, isEquivalentsChecked } = results[index];
+      const testCase = cases[index];
+      if (isEquivalentsChecked) equivalentsCheckedCount++;
       if (problems.length === 0) {
         if (index < corpus.length || (index - corpus.length + 1) % 25 === 0) {
           console.log(`ok   ${testCase.name}`);
@@ -669,15 +780,23 @@ async function main() {
       for (const problem of problems) console.log(`  ${problem}`);
       console.log(describeCase(testCase));
     }
-    const elapsedSeconds = ((Date.now() - startedAt) / 1000).toFixed(1);
-    console.log(`\n${cases.length - failureCount}/${cases.length} cases agree with the brute-force oracle (seed ${seed}, ${elapsedSeconds}s)`);
-    console.log(`${growthCheckedCount} of them also had their border-growth frontier checked to depth ${GROWTH_CHECK.depth}`);
-    console.log(`${equivalentsCheckedCount} had their equivalent layouts checked against a brute-force listing`);
-  } finally {
-    MiniZinc.shutdown();
-  }
+  };
+
+  const crashCount = await runCasesInChildren(cases, jobCount, (index, result) => {
+    results[index] = result;
+    printReady();
+  });
+
+  const elapsedSeconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+  console.log(`\n${cases.length - failureCount}/${cases.length} cases agree with the brute-force oracle (seed ${seed}, ${elapsedSeconds}s, ${jobCount} jobs)`);
+  console.log(`${growthCheckedCount} of them also had their border-growth frontier checked to depth ${GROWTH_CHECK.depth}`);
+  console.log(`${equivalentsCheckedCount} had their equivalent layouts checked against a brute-force listing`);
+  if (crashCount > 0) console.log(`${crashCount} child process crash(es); each crashed case was retried in a fresh child`);
   process.exitCode = failureCount === 0 ? 0 : 1;
 }
 
 const isRunDirectly = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
-if (isRunDirectly) main();
+if (isRunDirectly) {
+  if (process.argv.includes(WORKER_FLAG)) runCaseWorker();
+  else main();
+}

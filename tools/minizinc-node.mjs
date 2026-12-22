@@ -8,10 +8,14 @@
  * it bootstraps its worker from, and the worker-global location/require/
  * __dirname that the emscripten loader reads when it detects node.
  *
- * Run node with --no-memory-protection-keys (the npm scripts do). MiniZinc
- * recycles its solver worker every ten runs, and tearing a wasm-heavy worker
- * thread down has intermittently tripped a V8 internal check in its PKU-based
- * JIT protection (ThreadIsolation::UnregisterWasmAllocation) on Node 24.
+ * Run node with --no-memory-protection-keys --no-wasm-code-gc (the npm scripts
+ * do). MiniZinc terminates its solver worker after every solve, and tearing a
+ * wasm-heavy worker thread down has tripped a V8 internal check
+ * (ThreadIsolation::UnregisterWasmAllocation) on Node 24, killing the process.
+ * It was rare one process at a time and frequent with a dozen running at once;
+ * a stress run of 12 processes crashed 2 of them without --no-wasm-code-gc and
+ * none with it. Each worker lives for one solve, so keeping its replaced wasm
+ * code around costs little.
  */
 import Worker from 'web-worker';
 import path from 'node:path';
