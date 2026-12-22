@@ -21,11 +21,14 @@ import { loadMiniZincWasm } from './minizinc-node.mjs';
 import { bruteForceParetoFrontier } from './oracle.mjs';
 import {
   solveParetoFrontier, solveBorderGrowthFrontier, solveMostPopulationLayout, planBorderGrowths,
+  enumerateEquivalentLayouts, enumerateEquivalentConfigs,
 } from '../static/market-solver.mjs';
+import { forEachAdjacentTile } from '../static/market-rules.mjs';
 import { TILE, UNOWNED, computeOwnership, scoreLayout } from '../static/market-rules.mjs';
 
 const DEFAULT_RANDOM_CASE_COUNT = 200;
 const DEFAULT_SEED = 1;
+let equivalentsCheckedCount = 0;
 const CORPUS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tests', 'corpus');
 
 /** Random maps stay small enough for the exponential oracle to finish quickly. */
@@ -136,7 +139,7 @@ function randomCase(random, caseIndex) {
     }
   });
 
-  return { name: `random-${caseIndex}`, grid, cityCenters, actionOrder, expected: {} };
+  return { name: `random-${caseIndex}`, isRandom: true, grid, cityCenters, actionOrder, expected: {} };
 }
 
 function loadCorpus() {
@@ -240,6 +243,11 @@ async function checkGrowthFrontier(MiniZinc, testCase, depth) {
     return problems;
   }
   problems.push(...checkGrowthPopulationConfig(testCase, plans, existingBorderGrowthCount, solved));
+  problems.push(...checkEquivalentGrowthPlans(plans, existingBorderGrowthCount, oracleByOwnership, solved));
+  // Stopping at the cap kills the solver worker mid-solve, which can trip the
+  // intermittent V8 teardown crash minizinc-node.mjs describes, so this runs
+  // on the hand-written cases only.
+  if (!testCase.isRandom) problems.push(...await checkCappedEquivalentListing(MiniZinc, testCase, solved[0]));
   solved = solved.filter((point) => !point.isPopulationConfig);
 
   const expected = formatGrowthTotals(nonDominatedTriples(oraclePoints));
@@ -288,6 +296,51 @@ function checkGrowthPopulationConfig(testCase, plans, existingBorderGrowthCount,
   if (config.borderGrowthCount !== bestGrowthCount) {
     problems.push(`most population needs ${bestGrowthCount} growths but the sweep's uses ${config.borderGrowthCount}`);
   }
+  const tiedPlans = plans
+    .filter((plan) => existingBorderGrowthCount + plan.growthCities.length === bestGrowthCount)
+    .filter((plan) => bruteForceMostPopulation(grid, plan.owner, cityCenters.length) === bestTotal)
+    .map((plan) => plan.growthCities.join(','));
+  const listedPlans = config.equivalentGrowthPlans.map((growthCities) => growthCities.join(','));
+  if (listedPlans.slice().sort().join('|') !== tiedPlans.slice().sort().join('|')) {
+    problems.push(`most population ties plans [${listedPlans.join('|')}], brute force says [${tiedPlans.join('|')}]`);
+  }
+  return problems;
+}
+
+/**
+ * Each frontier point must list every plan with its growth count whose oracle
+ * frontier reached the same scores, its own plan first.
+ */
+function checkEquivalentGrowthPlans(plans, existingBorderGrowthCount, oracleByOwnership, solved) {
+  const problems = [];
+  for (const point of solved.filter((p) => !p.isPopulationConfig)) {
+    const expected = plans
+      .filter((plan) => existingBorderGrowthCount + plan.growthCities.length === point.borderGrowthCount)
+      .filter((plan) => oracleByOwnership.get(ownershipSignature(plan.owner)).some((config) =>
+        config.marketTotal === point.marketTotal && config.buildingTotal === point.buildingTotal))
+      .map((plan) => plan.growthCities.join(','));
+    const actual = point.equivalentGrowthPlans.map((growthCities) => growthCities.join(','));
+    if (actual[0] !== point.extraBorderGrowthCities.join(',')) {
+      problems.push(`point (${point.marketTotal},${point.buildingTotal},${point.borderGrowthCount}) does not list its own plan first`);
+    }
+    if (actual.slice().sort().join('|') !== expected.slice().sort().join('|')) {
+      problems.push(`point (${point.marketTotal},${point.buildingTotal},${point.borderGrowthCount}) ties plans [${actual.join('|')}], oracle says [${expected.join('|')}]`);
+    }
+  }
+  return problems;
+}
+
+/** A capped listing keeps the result's own layout first and stops at the cap. */
+async function checkCappedEquivalentListing(MiniZinc, testCase, point) {
+  const { grid, cityCenters, actionOrder } = testCase;
+  const maxLayouts = 2;
+  const listing = await enumerateEquivalentConfigs(MiniZinc, grid, cityCenters, actionOrder, point, { maxLayouts });
+  const problems = [];
+  const first = listing.layouts[0];
+  if (!first || first.layout !== point.layout || first.extraBorderGrowthCities.join(',') !== point.extraBorderGrowthCities.join(',')) {
+    problems.push('a capped equivalent listing does not start with the result\'s own layout');
+  }
+  if (listing.layouts.length > maxLayouts) problems.push(`a listing capped at ${maxLayouts} returned ${listing.layouts.length}`);
   return problems;
 }
 
@@ -394,6 +447,119 @@ function bruteForceMostPopulation(grid, owner, cityCount) {
   return best;
 }
 
+/**
+ * Above this many candidate layouts a map is too big to list by brute force,
+ * and its equivalent-layout check is skipped.
+ */
+const MAX_BRUTE_FORCE_LAYOUTS = 150000;
+
+/**
+ * Every legal layout of a map, by trying each choice of at most one new
+ * building and one new market per city: a new building needs an uncovered
+ * adjacent resource, a new market an adjacent building. What is already on the
+ * map stays.
+ *
+ * @param {number[][]} grid - Tile types per cell.
+ * @param {number[][]} owner - Owner per cell from computeOwnership.
+ * @param {number} cityCount - Number of cities.
+ * @param {boolean} isPlacingMarkets - Whether new markets may be placed.
+ * @returns {{signature: string, marketTotal: number, buildingTotal: number}[]|null}
+ *   Each legal layout and its score, or null if the map has too many to try.
+ */
+function bruteForceLayouts(grid, owner, cityCount, isPlacingMarkets) {
+  const tilesByCity = Array.from({ length: cityCount }, () => []);
+  const hasBuilding = new Array(cityCount).fill(false);
+  const hasMarket = new Array(cityCount).fill(false);
+  grid.forEach((row, r) => row.forEach((type, c) => {
+    const cityId = owner[r][c];
+    if (cityId === UNOWNED) return;
+    if (type === TILE.BUILDING) hasBuilding[cityId] = true;
+    if (type === TILE.MARKET) hasMarket[cityId] = true;
+    if (type === TILE.EMPTY || type === TILE.RESOURCE) tilesByCity[cityId].push([r, c]);
+  }));
+  const choicesByCity = tilesByCity.map((tiles, cityId) => {
+    const buildings = hasBuilding[cityId] ? [null] : [null, ...tiles];
+    const markets = hasMarket[cityId] || !isPlacingMarkets ? [null] : [null, ...tiles];
+    return buildings.flatMap((building) => markets
+      .filter((market) => !building || !market || building !== market)
+      .map((market) => ({ building, market })));
+  });
+  const candidateCount = choicesByCity.reduce((product, choices) => product * choices.length, 1);
+  if (candidateCount > MAX_BRUTE_FORCE_LAYOUTS) return null;
+
+  const rowCount = grid.length;
+  const colCount = grid[0].length;
+  const layout = grid.map((row) => row.slice());
+  const newBuildings = [];
+  const newMarkets = [];
+  const results = [];
+  const isLegal = (buildingLevel) => newBuildings.every(([r, c]) => buildingLevel[r][c] >= 1)
+    && newMarkets.every(([r, c]) => {
+      let isNextToBuilding = false;
+      forEachAdjacentTile(rowCount, colCount, r, c, (ar, ac) => {
+        if (layout[ar][ac] === TILE.BUILDING && owner[ar][ac] !== UNOWNED) isNextToBuilding = true;
+      });
+      return isNextToBuilding;
+    });
+  const walk = (cityId) => {
+    if (cityId === cityCount) {
+      const score = scoreLayout(layout, owner);
+      if (!isLegal(score.buildingLevel)) return;
+      results.push({
+        signature: layout.map((row) => row.join(',')).join(';'),
+        marketTotal: score.marketTotal,
+        buildingTotal: score.buildingTotal,
+      });
+      return;
+    }
+    for (const { building, market } of choicesByCity[cityId]) {
+      if (building) { layout[building[0]][building[1]] = TILE.BUILDING; newBuildings.push(building); }
+      if (market) { layout[market[0]][market[1]] = TILE.MARKET; newMarkets.push(market); }
+      walk(cityId + 1);
+      if (building) { layout[building[0]][building[1]] = grid[building[0]][building[1]]; newBuildings.pop(); }
+      if (market) { layout[market[0]][market[1]] = grid[market[0]][market[1]]; newMarkets.pop(); }
+    }
+  };
+  walk(0);
+  return results;
+}
+
+/**
+ * Lists the equivalents of each frontier point, and of the most-population
+ * layout, with no cap, and compares them with the brute-force listing of the
+ * layouts that score the same.
+ *
+ * @returns {Promise<{problems: string[], isChecked: boolean}>}
+ */
+async function checkEquivalentLayouts(MiniZinc, grid, owner, cityCount, frontier, mostPopulation) {
+  const withMarkets = bruteForceLayouts(grid, owner, cityCount, true);
+  const withoutMarkets = withMarkets && bruteForceLayouts(grid, owner, cityCount, false);
+  if (!withMarkets || !withoutMarkets) return { problems: [], isChecked: false };
+  const problems = [];
+  const targets = frontier.map((point) => ({
+    label: `(${point.marketTotal},${point.buildingTotal})`,
+    target: { marketTotal: point.marketTotal, buildingTotal: point.buildingTotal, isPlacingMarkets: true },
+    expected: withMarkets.filter((entry) =>
+      entry.marketTotal === point.marketTotal && entry.buildingTotal === point.buildingTotal),
+  }));
+  targets.push({
+    label: `most population ${mostPopulation.buildingTotal}`,
+    target: { marketTotal: null, buildingTotal: mostPopulation.buildingTotal, isPlacingMarkets: false },
+    expected: withoutMarkets.filter((entry) => entry.buildingTotal === mostPopulation.buildingTotal),
+  });
+  for (const { label, target, expected } of targets) {
+    const listing = await enumerateEquivalentLayouts(MiniZinc, grid, owner, cityCount, target);
+    const actual = listing.layouts.map((layout) => layout.map((row) => row.join(',')).join(';'));
+    const expectedSet = new Set(expected.map((entry) => entry.signature));
+    if (!listing.isComplete) problems.push(`equivalents of ${label}: an uncapped listing reports itself incomplete`);
+    if (new Set(actual).size !== actual.length) problems.push(`equivalents of ${label}: the listing repeats a layout`);
+    if (actual.length !== expectedSet.size || actual.some((signature) => !expectedSet.has(signature))) {
+      problems.push(`equivalents of ${label}: solver lists ${actual.length} layouts, brute force finds ${expectedSet.size}`);
+    }
+  }
+  return { problems, isChecked: true };
+}
+
 /** Problems with a most-population layout: new markets, or a wrong score. */
 function mostPopulationLayoutProblems(grid, config, expectedBuildingTotal) {
   const problems = [];
@@ -456,6 +622,10 @@ async function checkCase(MiniZinc, testCase, index) {
   problems.push(...mostPopulationLayoutProblems(grid, mostPopulation,
     bruteForceMostPopulation(grid, owner, cityCenters.length)));
 
+  const equivalents = await checkEquivalentLayouts(MiniZinc, grid, owner, cityCenters.length, solved, mostPopulation);
+  problems.push(...equivalents.problems);
+  if (equivalents.isChecked) equivalentsCheckedCount++;
+
   const growthDepth = growthCheckDepth(testCase, index);
   if (growthDepth > 0) problems.push(...await checkGrowthFrontier(MiniZinc, testCase, growthDepth));
   return problems;
@@ -492,6 +662,7 @@ async function main() {
     const elapsedSeconds = ((Date.now() - startedAt) / 1000).toFixed(1);
     console.log(`\n${cases.length - failureCount}/${cases.length} cases agree with the brute-force oracle (seed ${seed}, ${elapsedSeconds}s)`);
     console.log(`${growthCheckedCount} of them also had their border-growth frontier checked to depth ${GROWTH_CHECK.depth}`);
+    console.log(`${equivalentsCheckedCount} had their equivalent layouts checked against a brute-force listing`);
   } finally {
     MiniZinc.shutdown();
   }

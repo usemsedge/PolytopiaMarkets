@@ -171,6 +171,12 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
 .config-btn-idx{font-weight:700;font-size:11px;letter-spacing:.03em}
 .config-btn-totals{font-size:11px;white-space:nowrap}
 .calc-totals-row{display:flex;gap:18px;justify-content:center}
+#layout-stepper{display:flex;align-items:center;justify-content:center;gap:8px}
+#layout-stepper[hidden]{display:none}
+.layout-step-btn{width:28px;height:24px;border:2px solid #c5cae9;border-radius:5px;background:#fff;color:#3949ab;font:700 14px/1 system-ui,sans-serif;cursor:pointer;padding:0}
+.layout-step-btn:hover:not(:disabled){background:#eef0ff;border-color:#9fa8da}
+.layout-step-btn:disabled{opacity:.4;cursor:not-allowed}
+#layout-count{min-width:9em;text-align:center;color:#5c6bc0;font:500 12px system-ui,-apple-system,sans-serif}
 .calc-total{display:flex;flex-direction:column;align-items:center;gap:2px;line-height:1.2}
 .calc-total .calc-total-label{color:#5c6bc0;font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .calc-total strong{font-weight:700;font-size:22px;color:#1a237e;letter-spacing:.02em}
@@ -229,7 +235,9 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
 <p>Click <strong>Calculate</strong> to find the best possible market layouts.</p>
 <p>Each result is a trade-off between <strong>market stars</strong>, <strong>building population</strong> and
   <strong>border growths</strong> used; pick one to preview it. The last result, <strong>Pop</strong>, ignores
-  markets entirely: it places no markets and gets the most building population it can. A result may ask for border growths the map
+  markets entirely: it places no markets and gets the most building population it can.</p>
+<p>Many layouts can score exactly the same. Once the calculation finishes, use the <strong>‹ ›</strong> arrows
+  under the totals to step through the equivalent layouts for the result you picked (up to 50). A result may ask for border growths the map
   does not have yet — those cities are outlined in teal, with the borders they would gain.</p>
 <p>To use for buildings/resources other than windmills/farms, make the following substitutions: 
   <br>Math: Windmill -> Sawmill, Forest -> Crop, Lumber Hut -> Farm
@@ -321,7 +329,7 @@ Optimize for anything else (like hanging population)
 <div class="sidebar-label" id="tiles-label">Tiles</div>
 <div id="tile-cols"></div>
 </div></div>
-<div id="bottom-bar"><div><h2>Polytopia Market Calculator</h2><br><h4>Made by cityblock and JAQK</h4></div><div id="calc-bar-group"><button type="button" id="usage-btn" title="How to use" aria-haspopup="dialog" aria-controls="usage-modal">?</button><div id="calc-results" aria-live="polite"><div id="config-selector" role="group" aria-label="Optimal configurations"></div><div class="calc-totals-row"><div class="calc-total"><span class="calc-total-label">Market stars</span><strong id="market-stars-value">—</strong></div><div class="calc-total building"><span class="calc-total-label">Building pop</span><strong id="building-pop-value">—</strong></div><div class="calc-total growth"><span class="calc-total-label">Border growths</span><strong id="border-growth-value">—</strong></div></div></div><button type="button" id="calc-btn" disabled title="Loading solver…">Calculate</button><button type="button" id="clear-calc-btn" disabled title="Remove the calculation preview">Reset</button></div></div>
+<div id="bottom-bar"><div><h2>Polytopia Market Calculator</h2><br><h4>Made by cityblock and JAQK</h4></div><div id="calc-bar-group"><button type="button" id="usage-btn" title="How to use" aria-haspopup="dialog" aria-controls="usage-modal">?</button><div id="calc-results" aria-live="polite"><div id="config-selector" role="group" aria-label="Optimal configurations"></div><div class="calc-totals-row"><div class="calc-total"><span class="calc-total-label">Market stars</span><strong id="market-stars-value">—</strong></div><div class="calc-total building"><span class="calc-total-label">Building pop</span><strong id="building-pop-value">—</strong></div><div class="calc-total growth"><span class="calc-total-label">Border growths</span><strong id="border-growth-value">—</strong></div></div><div id="layout-stepper" hidden><button type="button" class="layout-step-btn" id="layout-prev" aria-label="Previous equivalent layout">‹</button><span id="layout-count"></span><button type="button" class="layout-step-btn" id="layout-next" aria-label="Next equivalent layout">›</button></div></div><button type="button" id="calc-btn" disabled title="Loading solver…">Calculate</button><button type="button" id="clear-calc-btn" disabled title="Remove the calculation preview">Reset</button></div></div>
 </div>
 <script type="module">
 const $ = id => document.getElementById(id);
@@ -343,6 +351,15 @@ let selectedConfigIdx = -1;
 // Until the user picks a point themselves, the preview follows the best market
 // total, which keeps improving as the sweep reaches deeper border-growth plans.
 let hasUserPickedConfig = false;
+// The request the previewed configs were calculated from, kept so their
+// equivalent layouts can be listed later.
+let previewRequest = null;
+// Equivalent layouts per config key: {status: 'loading'|'done'|'error', layouts,
+// isComplete}. Listed on demand, once the calculation has finished.
+let equivalentsByKey = new Map();
+let equivalentsLoad = null;  // {key, controller} for the listing in flight
+// Which of the previewed config's equivalent layouts is shown; 0 is its own.
+let selectedLayoutIdx = 0;
 
 function showCalcOverlay() {
   const o = $('calc-overlay');
@@ -526,6 +543,7 @@ function emptySession(name) {
     lockedCities: [],
     undoStack: [],
     previewConfigs: [],
+    previewRequest: null,
     selectedConfigIdx: -1,
     hasUserPickedConfig: false,
   };
@@ -541,6 +559,7 @@ function cloneSessionState(s) {
     lockedCities: (s.lockedCities || []).slice(),
     undoStack: (s.undoStack || []).map(cloneSnapshot),
     previewConfigs: s.previewConfigs || [],
+    previewRequest: s.previewRequest || null,
     selectedConfigIdx: s.selectedConfigIdx ?? -1,
     hasUserPickedConfig: !!s.hasUserPickedConfig,
   };
@@ -555,6 +574,7 @@ function captureCurrentIntoSession() {
   s.lockedCities = lockedCities.slice();
   s.undoStack = undoStack.slice(-MAX_UNDO).map(cloneSnapshot);
   s.previewConfigs = previewConfigs;
+  s.previewRequest = previewRequest;
   s.selectedConfigIdx = selectedConfigIdx;
   s.hasUserPickedConfig = hasUserPickedConfig;
 }
@@ -566,6 +586,8 @@ function applySessionToGlobals(s) {
   lockedCities = (s.lockedCities || []).slice();
   undoStack = (s.undoStack || []).map(cloneSnapshot);
   previewConfigs = s.previewConfigs || [];
+  previewRequest = s.previewRequest || null;
+  clearEquivalents();
   selectedConfigIdx = s.selectedConfigIdx ?? -1;
   hasUserPickedConfig = !!s.hasUserPickedConfig;
   if (Object.keys(tilesOwnedByCity).length === 0 && actionOrder.length > 0) rebuildOwnership();
@@ -573,6 +595,7 @@ function applySessionToGlobals(s) {
   renderConfigSelector();
   updateTotalsDisplay();
   updateClearCalcButton();
+  loadEquivalentsForPreview();
 }
 function persistSessions() {
   captureCurrentIntoSession();
@@ -1042,6 +1065,89 @@ function activePreviewConfig() {
   if (selectedConfigIdx < 0 || selectedConfigIdx >= previewConfigs.length) return null;
   return previewConfigs[selectedConfigIdx];
 }
+// The layout on screen: the previewed config's own, or the equivalent picked
+// with the arrows. Each has its own growth plan, which can differ between
+// equivalents.
+function activePreviewLayout() {
+  const cfg = activePreviewConfig();
+  if (!cfg) return null;
+  const entry = equivalentsByKey.get(configKey(cfg));
+  const equivalent = entry && entry.status === 'done' ? entry.layouts[selectedLayoutIdx] : null;
+  return equivalent || { layout: cfg.layout, extraBorderGrowthCities: cfg.extraBorderGrowthCities };
+}
+function clearEquivalents() {
+  if (equivalentsLoad) equivalentsLoad.controller.abort();
+  equivalentsLoad = null;
+  equivalentsByKey = new Map();
+  selectedLayoutIdx = 0;
+}
+// Lists the previewed config's equivalent layouts, unless they are listed
+// already. Waits for the calculation to finish, since its results can still
+// change until then. Only one listing runs at a time.
+async function loadEquivalentsForPreview() {
+  const cfg = activePreviewConfig();
+  if (!cfg || calcInProgress || !previewRequest || !marketCalculator) return;
+  const key = configKey(cfg);
+  if (equivalentsByKey.has(key)) return;
+  if (equivalentsLoad) {
+    equivalentsLoad.controller.abort();
+    equivalentsByKey.delete(equivalentsLoad.key);
+  }
+  const load = { key, controller: new AbortController() };
+  equivalentsLoad = load;
+  equivalentsByKey.set(key, { status: 'loading' });
+  renderLayoutStepper();
+  let entry;
+  try {
+    const result = await marketCalculator.enumerateEquivalents(previewRequest, cfg, { signal: load.controller.signal });
+    entry = { status: 'done', ...result };
+  } catch (e) {
+    if (load.controller.signal.aborted) return;
+    console.error('Could not list equivalent layouts:', e);
+    entry = { status: 'error' };
+  }
+  if (load.controller.signal.aborted) return;
+  equivalentsLoad = null;
+  equivalentsByKey.set(key, entry);
+  renderLayoutStepper();
+}
+function renderLayoutStepper() {
+  const stepper = $('layout-stepper');
+  if (!stepper) return;
+  const cfg = activePreviewConfig();
+  stepper.hidden = !cfg;
+  if (!cfg) return;
+  const entry = equivalentsByKey.get(configKey(cfg));
+  const count = $('layout-count'), prev = $('layout-prev'), next = $('layout-next');
+  const isDone = entry && entry.status === 'done';
+  const total = isDone ? entry.layouts.length : 0;
+  prev.disabled = next.disabled = !isDone || total <= 1;
+  if (calcInProgress) {
+    count.textContent = 'Layout 1 of …';
+    count.title = 'Equivalent layouts are listed once the calculation finishes.';
+  } else if (!entry || entry.status === 'loading') {
+    count.textContent = 'Layout 1 of …';
+    count.title = 'Finding layouts that score the same…';
+  } else if (entry.status === 'error') {
+    count.textContent = 'Layout 1';
+    count.title = 'Could not list equivalent layouts.';
+  } else {
+    count.textContent = total === 1 && entry.isComplete
+      ? 'Only layout'
+      : `Layout ${selectedLayoutIdx + 1} of ${total}${entry.isComplete ? '' : '+'}`;
+    const layoutAt = entry.layouts[selectedLayoutIdx];
+    count.title = (entry.isComplete ? 'Every layout that scores the same. ' : `The first ${total} layouts found that score the same. `)
+      + describeGrowths({ extraBorderGrowthCities: layoutAt.extraBorderGrowthCities });
+  }
+}
+function stepLayout(delta) {
+  const cfg = activePreviewConfig();
+  const entry = cfg && equivalentsByKey.get(configKey(cfg));
+  if (!entry || entry.status !== 'done' || entry.layouts.length <= 1) return;
+  const total = entry.layouts.length;
+  selectedLayoutIdx = (selectedLayoutIdx + delta + total) % total;
+  render();
+}
 // A frontier point is unique in its three objectives, so they identify it
 // across the reruns that arrive while the sweep is still going.
 // The population config sits outside the frontier and can share its scores.
@@ -1101,10 +1207,12 @@ function updateTotalsDisplay() {
 function selectConfig(idx) {
   if (idx < 0 || idx >= previewConfigs.length) return;
   hasUserPickedConfig = true;
+  if (idx !== selectedConfigIdx) selectedLayoutIdx = 0;
   selectedConfigIdx = idx;
   renderConfigSelector();
   updateTotalsDisplay();
   render();
+  loadEquivalentsForPreview();
 }
 // Shows the frontier found so far. The sweep keeps refining it, and a point can
 // be dropped by a better one at the same border-growth count, so the whole list
@@ -1113,11 +1221,14 @@ function setFrontier(configs) {
   const previewedKey = hasUserPickedConfig && activePreviewConfig() ? configKey(activePreviewConfig()) : null;
   previewConfigs = configs || [];
   const keptIdx = previewedKey === null ? -1 : previewConfigs.findIndex(c => configKey(c) === previewedKey);
+  const shownKey = activePreviewConfig() ? configKey(activePreviewConfig()) : null;
   selectedConfigIdx = keptIdx >= 0 ? keptIdx : bestMarketConfigIdx();
+  if (!activePreviewConfig() || configKey(activePreviewConfig()) !== shownKey) selectedLayoutIdx = 0;
   renderConfigSelector();
   updateTotalsDisplay();
   updateClearCalcButton();
   render();
+  loadEquivalentsForPreview();
 }
 // Enable the "Clear Calculation" button only when there is a preview to clear.
 function updateClearCalcButton() {
@@ -1127,6 +1238,8 @@ function updateClearCalcButton() {
 // Clears the previewed configs without re-rendering (callers render afterwards).
 function resetPreviewState() {
   previewConfigs = [];
+  previewRequest = null;
+  clearEquivalents();
   selectedConfigIdx = -1;
   hasUserPickedConfig = false;
   renderConfigSelector();
@@ -1137,9 +1250,9 @@ function resetPreviewState() {
 function render() {
   const container = $('grid-container'), wrapper = $('grid-wrapper');
   const rows = grid.length, cols = grid[0].length;
-  const previewConfig = activePreviewConfig();
-  const preview = previewConfig ? previewConfig.layout : null;
-  const growthCells = new Set((previewConfig ? previewConfig.extraBorderGrowthCities : [])
+  const previewLayout = activePreviewLayout();
+  const preview = previewLayout ? previewLayout.layout : null;
+  const growthCells = new Set((previewLayout ? previewLayout.extraBorderGrowthCities : [])
     .map(idx => cityCenters[idx])
     .filter(Boolean)
     .map(cc => `${cc.r},${cc.c}`));
@@ -1199,7 +1312,8 @@ function render() {
   // (the results block can be taller than this on large grids / small cells).
   bb.style.minHeight = (cellSize + 24) + 'px';
   bb.style.height = '';
-  renderBorders(previewConfig ? ownershipWithExtraGrowths(previewConfig.extraBorderGrowthCities) : tilesOwnedByCity);
+  renderBorders(previewLayout ? ownershipWithExtraGrowths(previewLayout.extraBorderGrowthCities) : tilesOwnedByCity);
+  renderLayoutStepper();
 }
 function renderBorders(ownedByCity) {
   const svg = $('border-svg'), container = $('grid-container'), wrapper = $('grid-wrapper');
@@ -1273,14 +1387,16 @@ $('calc-btn').onclick = () => {
   $('calc-btn').disabled = true;
   showCalcOverlay();
   resetPreviewState();
-  marketCalculator.calculate({
+  const request = {
     rows,
     cols,
     flatGrid: Int32Array.from(flatGrid),
     cityFlat: Int32Array.from(cityFlat),
     actionOrder: Int32Array.from(actionOrder),
     lockedCities: lockedCities.slice(),
-  }, {
+  };
+  previewRequest = request;
+  marketCalculator.calculate(request, {
     // Show the frontier as soon as it has a point; the rest fills in after.
     onFrontier: (configs) => {
       if (signal.aborted) return;
@@ -1302,6 +1418,8 @@ $('calc-btn').onclick = () => {
 };
 
 $('clear-calc-btn').onclick = () => { cancelCalculation(); resetPreviewState(); render(); };
+$('layout-prev').onclick = () => stepLayout(-1);
+$('layout-next').onclick = () => stepLayout(1);
 
 $('undo-btn').onclick = () => undoOnce();
 $('clear-btn').onclick = () => {

@@ -63,7 +63,7 @@ const NOT_PINNED = -1;
  * true value for placements that do not affect the objective, which is why
  * callers re-score layouts with scoreLayout rather than trusting them.
  */
-export const MARKET_MODEL = `
+const MODEL_BODY = `
 int: tileCount;
 int: cityCount;
 int: maxBuildingLevel;
@@ -148,9 +148,43 @@ var int: marketTotal = sum(cityMarketLevel);
 var int: buildingTotal = sum(cityBuildingLevel);
 constraint buildingTotal >= buildingTotalMin;
 constraint if marketTotalPinned >= 0 then marketTotal = marketTotalPinned endif;
+`;
 
+export const MARKET_MODEL = `${MODEL_BODY}
 solve maximize if isMaximizingMarket then marketTotal else buildingTotal endif;
 `;
+
+/**
+ * The placement model turned into a listing of every layout with given totals.
+ *
+ * The levels are pinned to their exact values here. MARKET_MODEL only bounds
+ * them from above, which is fine for maximising but would let one placement
+ * appear many times in a listing, once per slack level value. With the totals
+ * pinned too, each solution is a distinct placement scoring exactly as asked.
+ */
+const EQUIVALENT_LAYOUTS_MODEL = `${MODEL_BODY}
+int: buildingTotalPinned;
+
+constraint forall(p in TILE)(
+  buildingLevel[p] = bool2int(hasBuilding[p]) * min(maxBuildingLevel, fixedResourceCount[p]
+    + sum(r in coverableResourceTiles[p])(1 - bool2int(hasBuilding[r]) - bool2int(hasMarket[r])))
+);
+constraint forall(p in TILE)(
+  marketLevel[p] = bool2int(hasMarket[p]) * min(maxMarketLevel, sum(q in adjacentTiles[p])(buildingLevel[q]))
+);
+constraint buildingTotal = buildingTotalPinned;
+
+solve satisfy;
+`;
+
+/**
+ * Caps on listing equivalent layouts for an interactive caller: enough to page
+ * through, and quick enough to run whenever a result is picked.
+ */
+export const EQUIVALENT_LAYOUT_LIMITS = Object.freeze({
+  maxLayouts: 50,
+  timeLimitMs: 5000,
+});
 
 /**
  * Builds the model's data from a map and its ownership.
@@ -406,6 +440,160 @@ async function sweepFrontier(MiniZinc, grid, owner, cityCount, options) {
   return configs;
 }
 
+/** A layout as one string, to tell layouts apart. */
+function layoutSignature(layout) {
+  return layout.map((row) => row.join(',')).join(';');
+}
+
+/**
+ * Lists the layouts for one ownership map that score exactly the given totals.
+ *
+ * @param {object} MiniZinc - The `minizinc` package namespace (wasm or native).
+ * @param {number[][]} grid - Tile types per cell.
+ * @param {number[][]} owner - Owner per cell from computeOwnership.
+ * @param {number} cityCount - Number of cities.
+ * @param {{buildingTotal: number, marketTotal: number|null, isPlacingMarkets: boolean}} target -
+ *   The totals to match. A null market total matches any; with
+ *   `isPlacingMarkets` false the solver adds no markets of its own.
+ * @param {object} [options]
+ * @param {number} [options.maxLayouts] - Stop after this many layouts.
+ * @param {number} [options.timeLimitMs] - Stop after this long.
+ * @param {string} [options.solver] - MiniZinc solver tag.
+ * @param {AbortSignal} [options.signal] - Aborting it cancels the listing.
+ * @returns {Promise<{layouts: number[][][], isComplete: boolean}>} Distinct
+ *   layouts in the order the solver found them, and whether that is all of them.
+ * @throws {Error} If MiniZinc reports an error, or if a listed layout does not
+ *   score the target totals.
+ */
+export async function enumerateEquivalentLayouts(MiniZinc, grid, owner, cityCount, target, options = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const maxLayouts = options.maxLayouts ?? Infinity;
+  const { tiles, data } = buildPlacementModelData(grid, owner, cityCount);
+  const model = new MiniZinc.Model();
+  model.addFile('equivalents.mzn', EQUIVALENT_LAYOUTS_MODEL);
+  model.addJson({
+    ...data,
+    isMaximizingMarket: false,
+    marketTotalPinned: target.marketTotal ?? NOT_PINNED,
+    buildingTotalMin: 0,
+    isPlacingMarkets: target.isPlacingMarkets,
+    buildingTotalPinned: target.buildingTotal,
+  });
+
+  const solveOptions = { solver: options.solver ?? DEFAULT_SOLVER, 'all-solutions': true };
+  if (Number.isFinite(options.timeLimitMs)) solveOptions['time-limit'] = Math.max(1, Math.round(options.timeLimitMs));
+  const solve = model.solve({ options: solveOptions });
+
+  const layouts = [];
+  const seen = new Set();
+  const errors = [];
+  let isCapped = false;
+  let mismatch = null;
+  solve.on('error', (event) => errors.push(event.message));
+  solve.on('solution', (event) => {
+    if (isCapped || mismatch) return;
+    const values = event.output.json;
+    const layout = applyPlacements(grid, tiles, values.hasBuilding, values.hasMarket);
+    const signature = layoutSignature(layout);
+    if (seen.has(signature)) return;
+    seen.add(signature);
+    const score = scoreLayout(layout, owner);
+    if (score.buildingTotal !== target.buildingTotal
+      || (target.marketTotal !== null && target.marketTotal !== undefined && score.marketTotal !== target.marketTotal)) {
+      mismatch = `Listed layout scores (${score.marketTotal}, ${score.buildingTotal}), not the target (${target.marketTotal}, ${target.buildingTotal})`;
+      solve.cancel();
+      return;
+    }
+    layouts.push(layout);
+    if (layouts.length >= maxLayouts) {
+      isCapped = true;
+      solve.cancel();
+    }
+  });
+  const cancelSolve = () => { if (solve.isRunning()) solve.cancel(); };
+  signal?.addEventListener('abort', cancelSolve, { once: true });
+  let result = null;
+  try {
+    result = await solve;
+  } catch (e) {
+    // Stopping at the cap or on a mismatch cancels the solve, which rejects.
+    signal?.throwIfAborted();
+    if (!isCapped && !mismatch) throw e;
+  } finally {
+    signal?.removeEventListener('abort', cancelSolve);
+  }
+
+  if (mismatch) throw new Error(mismatch);
+  if (errors.length > 0) throw new Error(`MiniZinc error: ${errors.join('; ')}`);
+  const isComplete = !isCapped && (result?.status === 'ALL_SOLUTIONS' || result?.status === 'UNSATISFIABLE');
+  return { layouts, isComplete };
+}
+
+/**
+ * Lists the layouts equivalent to one result of solveBorderGrowthFrontier:
+ * those scoring the same, under its growth plan or any other plan with the
+ * same growth count that reached the same scores. A population config matches
+ * on building population alone and never adds markets.
+ *
+ * The result's own layout always comes first, so the list never loses it to
+ * the cap. Plans are listed in turn, the result's own plan first.
+ *
+ * @param {object} MiniZinc - The `minizinc` package namespace (wasm or native).
+ * @param {number[][]} grid - Tile types per cell.
+ * @param {{row: number, col: number}[]} cityCenters - City centre per city id.
+ * @param {number[]} actionOrder - City ids in capture/growth order.
+ * @param {object} config - A result: its totals, `layout`,
+ *   `extraBorderGrowthCities`, `isPopulationConfig` and, optionally,
+ *   `equivalentGrowthPlans`.
+ * @param {object} [options] - As enumerateEquivalentLayouts; the caps apply to
+ *   the whole listing.
+ * @returns {Promise<{layouts: {layout: number[][], extraBorderGrowthCities: number[]}[], isComplete: boolean}>}
+ */
+export async function enumerateEquivalentConfigs(MiniZinc, grid, cityCenters, actionOrder, config, options = {}) {
+  const maxLayouts = options.maxLayouts ?? Infinity;
+  const startedAt = performance.now();
+  const timeLeftMs = () => (Number.isFinite(options.timeLimitMs)
+    ? Math.max(0, options.timeLimitMs - (performance.now() - startedAt))
+    : Infinity);
+  const growthPlans = config.equivalentGrowthPlans ?? [config.extraBorderGrowthCities];
+  const target = {
+    buildingTotal: config.buildingTotal,
+    marketTotal: config.isPopulationConfig ? null : config.marketTotal,
+    isPlacingMarkets: !config.isPopulationConfig,
+  };
+  const entryKey = (growthCities, layout) => `${growthCities.join(',')}|${layoutSignature(layout)}`;
+
+  const found = [{ layout: config.layout, extraBorderGrowthCities: config.extraBorderGrowthCities.slice() }];
+  const seen = new Set([entryKey(config.extraBorderGrowthCities, config.layout)]);
+  let isComplete = true;
+  for (const growthCities of growthPlans) {
+    if (found.length >= maxLayouts || timeLeftMs() === 0) {
+      isComplete = false;
+      break;
+    }
+    const owner = computeOwnership(grid, cityCenters, actionOrder.concat(growthCities));
+    // One extra, since the listing may include the result's own layout again.
+    const listing = await enumerateEquivalentLayouts(MiniZinc, grid, owner, cityCenters.length, target, {
+      ...options,
+      maxLayouts: maxLayouts - found.length + 1,
+      timeLimitMs: timeLeftMs(),
+    });
+    for (const layout of listing.layouts) {
+      const key = entryKey(growthCities, layout);
+      if (seen.has(key)) continue;
+      if (found.length >= maxLayouts) {
+        isComplete = false;
+        break;
+      }
+      seen.add(key);
+      found.push({ layout, extraBorderGrowthCities: growthCities.slice() });
+    }
+    if (!listing.isComplete) isComplete = false;
+  }
+  return { layouts: found, isComplete };
+}
+
 /**
  * Finds the layout with the most building population for one ownership map,
  * leaving markets out entirely: the solver places none of its own, and market
@@ -604,6 +792,8 @@ export function planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowth
  *   total, counting the ones already in `actionOrder`.
  * @property {number[]} extraBorderGrowthCities - City ids to grow on top of
  *   `actionOrder` to reach this layout.
+ * @property {number[][]} equivalentGrowthPlans - Every plan with this growth
+ *   count that reached these scores, this layout's own plan first.
  */
 
 /**
@@ -638,15 +828,21 @@ function hasSameScores(a, b) {
 
 /**
  * Adds a point to a frontier, dropping whatever it dominates. A point that ties
- * one already there is dropped, so the first plan to reach a score keeps it —
- * and since plans are tried fewest-growths-first, that is the cheapest one.
+ * one already there keeps the first plan's layout — and since plans are tried
+ * fewest-growths-first, that is the cheapest one — but its growth plan is
+ * recorded in the existing point's `equivalentGrowthPlans`.
  *
  * @param {GrowthFrontierConfig[]} frontier - Mutated in place.
  * @param {GrowthFrontierConfig} candidate - The point to add.
- * @returns {boolean} Whether the frontier changed.
+ * @returns {boolean} Whether the frontier's points changed.
  */
 function addToFrontier(frontier, candidate) {
-  if (frontier.some((point) => hasSameScores(point, candidate) || dominates(point, candidate))) return false;
+  const tied = frontier.find((point) => hasSameScores(point, candidate));
+  if (tied) {
+    tied.equivalentGrowthPlans.push(candidate.extraBorderGrowthCities.slice());
+    return false;
+  }
+  if (frontier.some((point) => dominates(point, candidate))) return false;
   for (let index = frontier.length - 1; index >= 0; index--) {
     if (dominates(candidate, frontier[index])) frontier.splice(index, 1);
   }
@@ -745,9 +941,13 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
           ...mostPopulation,
           borderGrowthCount: existingBorderGrowthCount + plan.growthCities.length,
           extraBorderGrowthCities: plan.growthCities.slice(),
+          equivalentGrowthPlans: [plan.growthCities.slice()],
           isPopulationConfig: true,
         };
         if (options.onFrontier) options.onFrontier(withPopulationConfig());
+      } else if (mostPopulation && mostPopulation.buildingTotal === populationConfig.buildingTotal
+        && populationConfig.borderGrowthCount === existingBorderGrowthCount + plan.growthCities.length) {
+        populationConfig.equivalentGrowthPlans.push(plan.growthCities.slice());
       }
     }
 
@@ -760,6 +960,7 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
           ...config,
           borderGrowthCount: existingBorderGrowthCount + plan.growthCities.length,
           extraBorderGrowthCities: plan.growthCities.slice(),
+          equivalentGrowthPlans: [plan.growthCities.slice()],
         });
         if (hasChanged && options.onFrontier) options.onFrontier(withPopulationConfig());
       },
