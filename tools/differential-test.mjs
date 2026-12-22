@@ -272,38 +272,48 @@ async function checkGrowthFrontier(MiniZinc, testCase, depth) {
 }
 
 /**
- * The sweep's population config must be the most population of any plan, at
- * the fewest growths that reach it, and must come last.
+ * The sweep's population configs must come last, fewest growths first, one
+ * per growth count whose most population beats every smaller count's, each
+ * with that most population and every plan at its count that reaches it.
  */
 function checkGrowthPopulationConfig(testCase, plans, existingBorderGrowthCount, solved) {
   const { grid, cityCenters } = testCase;
   const populationConfigs = solved.filter((point) => point.isPopulationConfig);
-  if (populationConfigs.length !== 1 || !solved[solved.length - 1].isPopulationConfig) {
-    return [`expected one population config, last; got ${populationConfigs.length}`];
+  const firstPopulationIdx = solved.findIndex((point) => point.isPopulationConfig);
+  if (populationConfigs.length === 0 || solved.slice(firstPopulationIdx).some((point) => !point.isPopulationConfig)) {
+    return [`expected the population configs to come last; got ${populationConfigs.length}`];
   }
-  let bestTotal = -1;
-  let bestGrowthCount = 0;
+  const bestByCount = new Map();
   for (const plan of plans) {
     const total = bruteForceMostPopulation(grid, plan.owner, cityCenters.length);
     const growthCount = existingBorderGrowthCount + plan.growthCities.length;
-    if (total > bestTotal || (total === bestTotal && growthCount < bestGrowthCount)) {
-      bestTotal = total;
-      bestGrowthCount = growthCount;
+    const best = bestByCount.get(growthCount);
+    if (!best || total > best.total) bestByCount.set(growthCount, { total, plans: [plan.growthCities.join(',')] });
+    else if (total === best.total) best.plans.push(plan.growthCities.join(','));
+  }
+  const expected = [];
+  for (const [growthCount, best] of [...bestByCount].sort((a, b) => a[0] - b[0])) {
+    if (expected.length === 0 || best.total > expected[expected.length - 1].total) expected.push({ growthCount, ...best });
+  }
+  const problems = [];
+  const describe = (list) => list.map((entry) => `${entry.total}@${entry.growthCount}`).join(' ');
+  const actualTotals = describe(populationConfigs.map((config) => ({ total: config.buildingTotal, growthCount: config.borderGrowthCount })));
+  if (actualTotals !== describe(expected)) {
+    return [`most population per growth count: solver ${actualTotals} vs brute force ${describe(expected)}`];
+  }
+  populationConfigs.forEach((config, i) => {
+    problems.push(...mostPopulationLayoutProblems(grid, config, expected[i].total));
+    if (config.borderGrowthCount !== existingBorderGrowthCount + config.extraBorderGrowthCities.length) {
+      problems.push(`a population config reports ${config.borderGrowthCount} growths but lists ${config.extraBorderGrowthCities.length} extra`);
     }
-  }
-  const [config] = populationConfigs;
-  const problems = mostPopulationLayoutProblems(grid, config, bestTotal);
-  if (config.borderGrowthCount !== bestGrowthCount) {
-    problems.push(`most population needs ${bestGrowthCount} growths but the sweep's uses ${config.borderGrowthCount}`);
-  }
-  const tiedPlans = plans
-    .filter((plan) => existingBorderGrowthCount + plan.growthCities.length === bestGrowthCount)
-    .filter((plan) => bruteForceMostPopulation(grid, plan.owner, cityCenters.length) === bestTotal)
-    .map((plan) => plan.growthCities.join(','));
-  const listedPlans = config.equivalentGrowthPlans.map((growthCities) => growthCities.join(','));
-  if (listedPlans.slice().sort().join('|') !== tiedPlans.slice().sort().join('|')) {
-    problems.push(`most population ties plans [${listedPlans.join('|')}], brute force says [${tiedPlans.join('|')}]`);
-  }
+    const listedPlans = config.equivalentGrowthPlans.map((growthCities) => growthCities.join(','));
+    if (listedPlans[0] !== config.extraBorderGrowthCities.join(',')) {
+      problems.push(`population config at ${config.borderGrowthCount} growths does not list its own plan first`);
+    }
+    if (listedPlans.slice().sort().join('|') !== expected[i].plans.slice().sort().join('|')) {
+      problems.push(`population config at ${config.borderGrowthCount} growths ties plans [${listedPlans.join('|')}], brute force says [${expected[i].plans.join('|')}]`);
+    }
+  });
   return problems;
 }
 

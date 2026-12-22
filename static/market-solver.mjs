@@ -878,9 +878,11 @@ function sortedFrontier(frontier) {
  * `onFrontier` rather than one point at a time.
  *
  * With `includePopulationConfig`, each plan also gets a solveMostPopulationLayout
- * solve, and the layout with the most building population (fewest growths on a
- * tie) is appended after the frontier, marked `isPopulationConfig`. It ignores
- * markets, so it is not part of the frontier and is not compared against it.
+ * solve. The layout with the most building population at each growth count is
+ * appended after the frontier, fewest growths first, marked
+ * `isPopulationConfig`; a growth count is left out when it gets no more
+ * population than a smaller one. These ignore markets, so they are not part of
+ * the frontier and are not compared against it.
  *
  * @param {object} MiniZinc - The `minizinc` package namespace (wasm or native).
  * @param {number[][]} grid - Tile types per cell.
@@ -914,10 +916,14 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
     planBorderGrowths(grid, cityCenters, actionOrder, maxExtraGrowths, options.lockedCityIds);
 
   const frontier = [];
-  let populationConfig = null;
-  const withPopulationConfig = () => {
-    const sorted = sortedFrontier(frontier);
-    return populationConfig ? sorted.concat(populationConfig) : sorted;
+  // Most building population per total growth count.
+  const populationConfigs = new Map();
+  const withPopulationConfigs = () => {
+    const shown = [];
+    for (const config of [...populationConfigs.values()].sort((a, b) => a.borderGrowthCount - b.borderGrowthCount)) {
+      if (shown.length === 0 || config.buildingTotal > shown[shown.length - 1].buildingTotal) shown.push(config);
+    }
+    return sortedFrontier(frontier).concat(shown);
   };
   for (const plan of plans) {
     options.signal?.throwIfAborted();
@@ -934,20 +940,19 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
         ...options,
         budgetLeftMs: planBudgetLeftMs,
       });
-      // Plans run fewest growths first, so only a strictly better total
-      // replaces the one found so far.
-      if (mostPopulation && (!populationConfig || mostPopulation.buildingTotal > populationConfig.buildingTotal)) {
-        populationConfig = {
+      const borderGrowthCount = existingBorderGrowthCount + plan.growthCities.length;
+      const best = populationConfigs.get(borderGrowthCount);
+      if (mostPopulation && (!best || mostPopulation.buildingTotal > best.buildingTotal)) {
+        populationConfigs.set(borderGrowthCount, {
           ...mostPopulation,
-          borderGrowthCount: existingBorderGrowthCount + plan.growthCities.length,
+          borderGrowthCount,
           extraBorderGrowthCities: plan.growthCities.slice(),
           equivalentGrowthPlans: [plan.growthCities.slice()],
           isPopulationConfig: true,
-        };
-        if (options.onFrontier) options.onFrontier(withPopulationConfig());
-      } else if (mostPopulation && mostPopulation.buildingTotal === populationConfig.buildingTotal
-        && populationConfig.borderGrowthCount === existingBorderGrowthCount + plan.growthCities.length) {
-        populationConfig.equivalentGrowthPlans.push(plan.growthCities.slice());
+        });
+        if (options.onFrontier) options.onFrontier(withPopulationConfigs());
+      } else if (mostPopulation && mostPopulation.buildingTotal === best.buildingTotal) {
+        best.equivalentGrowthPlans.push(plan.growthCities.slice());
       }
     }
 
@@ -962,9 +967,9 @@ export async function solveBorderGrowthFrontier(MiniZinc, grid, cityCenters, act
           extraBorderGrowthCities: plan.growthCities.slice(),
           equivalentGrowthPlans: [plan.growthCities.slice()],
         });
-        if (hasChanged && options.onFrontier) options.onFrontier(withPopulationConfig());
+        if (hasChanged && options.onFrontier) options.onFrontier(withPopulationConfigs());
       },
     });
   }
-  return withPopulationConfig();
+  return withPopulationConfigs();
 }

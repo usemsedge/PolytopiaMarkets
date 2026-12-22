@@ -234,8 +234,9 @@ body{background:#f0f0f0;display:flex;align-items:flex-start;justify-content:cent
 <p>Use the tabs at the top for independent maps. <strong>Import</strong> opens the map in a new tab with no undo history and no calculation preview. <strong>Export</strong> writes this tab as Polytopia Board Notation. Sessions are saved in this browser.</p>
 <p>Click <strong>Calculate</strong> to find the best possible market layouts.</p>
 <p>Each result is a trade-off between <strong>market stars</strong>, <strong>building population</strong> and
-  <strong>border growths</strong> used; pick one to preview it. The last result, <strong>Pop</strong>, ignores
-  markets entirely: it places no markets and gets the most building population it can.</p>
+  <strong>border growths</strong> used; pick one to preview it. The last results, <strong>Pop</strong>, ignore
+  markets entirely: they place no markets and get the most building population they can, one for each
+  number of border growths that adds population.</p>
 <p>Many layouts can score exactly the same. Once the calculation finishes, use the <strong>‹ ›</strong> arrows
   under the totals to step through the equivalent layouts for the result you picked (up to 50). A result may ask for border growths the map
   does not have yet — those cities are outlined in teal, with the borders they would gain.</p>
@@ -1150,13 +1151,13 @@ function stepLayout(delta) {
 }
 // A frontier point is unique in its three objectives, so they identify it
 // across the reruns that arrive while the sweep is still going.
-// The population config sits outside the frontier and can share its scores.
+// The population configs sit outside the frontier and can share its scores.
 function configKey(cfg) {
   return `${cfg.isPopulationConfig ? 'pop' : 'frontier'}:${cfg.borderGrowthCount}:${cfg.marketTotal}:${cfg.buildingTotal}`;
 }
 // Configs are ordered fewest growths first, then most stars, so the first
 // config with the highest star total is also the cheapest way to reach it. The
-// population config is only picked when it is all there is so far.
+// population configs are only picked when they are all there is so far.
 function bestMarketConfigIdx() {
   let best = -1;
   previewConfigs.forEach((cfg, i) => {

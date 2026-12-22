@@ -28,8 +28,9 @@ const SOLVER_WORKER_COUNT = 1;
  *   to border-grow on top of what the map already has.
  * @property {Int32Array} layout - Tile types, row-major.
  * @property {boolean} isProvenOptimal - False if a time limit cut the search short.
- * @property {boolean} isPopulationConfig - True for the one extra layout with
- *   the most building population and no new markets. It always comes last.
+ * @property {boolean} isPopulationConfig - True for the extra layouts with the
+ *   most building population and no new markets, one per growth count that
+ *   adds population. They come last, fewest growths first.
  * @property {number[][]} equivalentGrowthPlans - Every growth plan with this
  *   growth count that reached these scores, this layout's own plan first.
  */
